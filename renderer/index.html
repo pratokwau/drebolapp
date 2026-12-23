@@ -3,53 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Drebol VPN</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: #1a1a1a; color: #f2f2f2;
-    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
-    height: 100vh; overflow: hidden; user-select: none;
-  }
-  #snow { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
-  .wrap { position: relative; z-index: 2; padding: 28px 24px; display: flex; flex-direction: column; height: 100vh; }
-  .logo { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 18px; }
-  .logo img { width: 96px; height: auto; filter: drop-shadow(0 10px 24px rgba(0,0,0,.55)); }
-  .logo h1 { font-size: 22px; font-weight: 800; letter-spacing: .02em; }
-  .logo p { font-size: 12px; color: #9a9a9a; }
-  .card { background: #262626; border: 1px solid #404040; border-radius: 16px; padding: 14px; margin-bottom: 14px; }
-  .card label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #9a9a9a; display: block; margin-bottom: 8px; }
-  .row { display: flex; gap: 8px; }
-  input {
-    flex: 1; min-width: 0; background: #1a1a1a; border: 1px solid #404040; border-radius: 10px;
-    color: #f2f2f2; padding: 10px 12px; font-size: 13px; outline: none;
-  }
-  input:focus { border-color: #8a8a8a; }
-  button { font: inherit; cursor: pointer; border: none; border-radius: 10px; }
-  .btn-white { background: #fff; color: #1a1a1a; font-weight: 700; padding: 10px 16px; font-size: 13px; }
-  .btn-white:disabled { opacity: .45; cursor: default; }
-  #servers { overflow-y: auto; flex: 1; min-height: 0; }
-  .server {
-    display: flex; align-items: center; justify-content: space-between;
-    background: #262626; border: 1px solid #404040; border-radius: 14px;
-    padding: 13px 16px; margin-bottom: 8px; cursor: pointer; font-size: 15px;
-  }
-  .server:hover { border-color: #6a6a6a; }
-  .server.selected { border-color: #fff; background: #2e2e2e; }
-  .server .proto { font-size: 11px; color: #9a9a9a; text-transform: uppercase; letter-spacing: .06em; }
-  .server .dot { width: 9px; height: 9px; border-radius: 50%; background: #555; margin-right: 10px; flex: none; }
-  .server.live .dot { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,.8); }
-  .server .name { display: flex; align-items: center; }
-  #connect {
-    width: 100%; padding: 17px; font-size: 17px; font-weight: 800; border-radius: 16px;
-    background: #fff; color: #1a1a1a; margin-top: 6px;
-  }
-  #connect.on { background: #262626; color: #fff; border: 1px solid #fff; }
-  #connect:disabled { opacity: .45; cursor: default; }
-  #status { text-align: center; font-size: 13px; color: #9a9a9a; margin-top: 12px; min-height: 18px; }
-  #status.err { color: #f87171; }
-  #status.ok { color: #4ade80; }
-  .hint { text-align: center; font-size: 11px; color: #666; margin-top: 8px; }
-</style>
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <canvas id="snow"></canvas>
@@ -60,49 +14,124 @@
     <p>Финляндия · Германия · Франция</p>
   </div>
 
-  <div class="card">
-    <label>Ссылка подписки</label>
-    <div class="row">
-      <input id="sub" type="text" placeholder="https://sub.drbl.tech/…" spellcheck="false">
-      <button class="btn-white" id="load">Загрузить</button>
+  <!-- Экран входа -->
+  <div id="screen-welcome" class="screen">
+    <h2 class="welcome-title">Добро пожаловать</h2>
+    <p class="welcome-sub">Войди в свой аккаунт Drebol — подписка подгрузится сама</p>
+    <button class="login-btn" data-method="telegram">Войти через Telegram</button>
+    <button class="login-btn" data-method="yandex">Войти через Яндекс ID</button>
+    <button class="login-btn" data-method="google">Войти через Google</button>
+    <button class="login-btn" data-method="email">Войти по коду на почту</button>
+    <p class="hint">Откроется страница входа в браузере.<br>Яндекс, Google и почта работают, если привязаны в профиле кабинета.</p>
+    <button class="link-btn" id="show-manual">Войти по ссылке подписки</button>
+    <div id="manual" hidden>
+      <div class="card">
+        <label>Ссылка подписки</label>
+        <div class="row">
+          <input id="sub" type="text" placeholder="https://sub.drbl.tech/…" spellcheck="false">
+          <button class="btn-white" id="load">Загрузить</button>
+        </div>
+      </div>
     </div>
   </div>
 
-  <div id="servers"></div>
+  <!-- Ожидание входа в браузере -->
+  <div id="screen-waiting" class="screen" hidden>
+    <h2 class="welcome-title">Ждём вход…</h2>
+    <p class="welcome-sub">Заверши вход на открывшейся странице в браузере,<br>приложение подхватит его само</p>
+    <div class="spinner"></div>
+    <button class="link-btn" id="auth-cancel">Отмена</button>
+  </div>
 
-  <button id="connect" disabled>Подключить</button>
-  <div id="status">Вставь ссылку подписки из бота @drebolvpn_bot</div>
-  <div class="hint">Прототип 0.1.0 · системный прокси · ядро sing-box</div>
+  <!-- Главный экран -->
+  <div id="screen-main" class="screen" hidden>
+    <div class="card" id="sub-info"></div>
+    <div id="servers"></div>
+    <button id="connect" disabled>Подключить</button>
+  </div>
+
+  <div id="status">Загрузка…</div>
+
+  <div class="bottom-bar">
+    <button data-link="bot">Telegram-бот</button>
+    <button data-link="support">Поддержка</button>
+    <button data-link="cabinet">Кабинет</button>
+    <button id="logout" hidden>Выйти</button>
+  </div>
+  <div class="hint">Drebol VPN 0.2.0 · системный прокси · ядро sing-box</div>
 </div>
 
 <script>
-  // Лёгкий медленный снег, как на сайте
+  // Лёгкий снег: мало хлопьев, пауза когда окно скрыто — CPU не грузим.
   const cv = document.getElementById('snow'), ctx = cv.getContext('2d');
-  let W, H, flakes = [];
+  let W, H, flakes = [], snowOn = true;
   function resize() {
     W = cv.width = innerWidth; H = cv.height = innerHeight;
-    flakes = Array.from({length: 55}, () => ({
-      x: Math.random()*W, y: Math.random()*H, r: .8 + Math.random()*2.2,
-      s: .18 + Math.random()*.4, drift: Math.random()*Math.PI*2
+    flakes = Array.from({length: 32}, () => ({
+      x: Math.random()*W, y: Math.random()*H, r: .8 + Math.random()*2,
+      s: .15 + Math.random()*.35, drift: Math.random()*Math.PI*2
     }));
   }
   addEventListener('resize', resize); resize();
+  document.addEventListener('visibilitychange', () => { snowOn = !document.hidden; });
   (function tick(t) {
-    ctx.clearRect(0, 0, W, H); ctx.fillStyle = 'rgba(255,255,255,.75)';
-    for (const f of flakes) {
-      f.y += f.s; f.x += Math.sin(t/1600 + f.drift) * .25;
-      if (f.y > H + 4) { f.y = -4; f.x = Math.random()*W; }
-      ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI*2); ctx.fill();
+    if (snowOn) {
+      ctx.clearRect(0, 0, W, H); ctx.fillStyle = 'rgba(255,255,255,.7)';
+      for (const f of flakes) {
+        f.y += f.s; f.x += Math.sin(t/1600 + f.drift) * .22;
+        if (f.y > H + 4) { f.y = -4; f.x = Math.random()*W; }
+        ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI*2); ctx.fill();
+      }
     }
     requestAnimationFrame(tick);
   })(0);
 
   const $ = (id) => document.getElementById(id);
-  let servers = [], selected = null, connectedTag = null, busy = false;
+  let servers = [], selected = null, connectedTag = null, busy = false, account = null;
 
   function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = cls || ''; }
+  function show(screen) {
+    for (const id of ['screen-welcome', 'screen-waiting', 'screen-main']) {
+      $(id).hidden = id !== screen;
+    }
+    $('logout').hidden = screen !== 'screen-main' || !account;
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    return isNaN(d) ? '—' : d.toLocaleDateString('ru-RU',
+      { day: 'numeric', month: 'long', year: 'numeric' });
+  }
+
+  function renderSubInfo() {
+    const box = $('sub-info');
+    if (!account) { box.innerHTML = '<div class="sub-line">Подписка по ссылке</div>'; return; }
+    const u = account.user || {}, sub = account.subscription;
+    const name = u.first_name || u.name || u.username || 'Аккаунт Drebol';
+    let html = '<div class="sub-name"></div>';
+    if (!sub) {
+      html += '<div class="sub-line">Подписки пока нет — оформи в боте, триал 5 дней</div>';
+    } else {
+      const left = sub.time_left_display ||
+        (sub.days_left != null ? 'осталось ' + sub.days_left + ' дн.' : '');
+      html += '<div class="sub-line">' +
+        (sub.is_trial ? 'Триал' : 'Подписка') + ' до ' + fmtDate(sub.end_date) +
+        (left ? ' · ' + left : '') + '</div>';
+      html += '<div class="sub-line dim">Устройств: ' + (sub.device_limit || '—') +
+        (sub.traffic_limit_gb
+          ? ' · трафик: ' + sub.traffic_used_gb + ' / ' + sub.traffic_limit_gb + ' ГБ'
+          : ' · трафик без лимита') + '</div>';
+      if (sub.status !== 'active') {
+        html += '<div class="sub-line err">Статус: ' + sub.status + ' — продли в боте или кабинете</div>';
+      }
+    }
+    box.innerHTML = html;
+    box.querySelector('.sub-name').textContent = name;
+  }
 
   function render() {
+    renderSubInfo();
     const box = $('servers'); box.innerHTML = '';
     for (const s of servers) {
       const div = document.createElement('div');
@@ -122,6 +151,17 @@
     btn.className = connectedTag ? 'on' : '';
   }
 
+  function enterMain() {
+    show('screen-main');
+    if (!selected && servers.length) {
+      selected = (servers.find(s => s.tag.includes('Автовыбор')) || servers[0]).tag;
+    }
+    render();
+    setStatus(connectedTag ? 'Подключено: ' + connectedTag
+      : servers.length ? 'Выбери страну и подключайся' : 'Серверов в подписке нет',
+      connectedTag ? 'ok' : '');
+  }
+
   async function doConnect() {
     busy = true; render(); setStatus('Запускаю sing-box…');
     try {
@@ -135,38 +175,82 @@
     busy = false; render();
   }
 
+  document.querySelectorAll('.login-btn').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        show('screen-waiting'); setStatus('Открываю страницу входа в браузере…');
+        await window.drebol.authStart(btn.dataset.method);
+      } catch (e) {
+        show('screen-welcome');
+        setStatus(String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
+      }
+    };
+  });
+  $('auth-cancel').onclick = async () => {
+    await window.drebol.authCancel();
+    show('screen-welcome'); setStatus('Вход отменён');
+  };
+  $('show-manual').onclick = () => { $('manual').hidden = !$('manual').hidden; };
+  $('logout').onclick = async () => {
+    busy = true; render();
+    await window.drebol.logout();
+    account = null; servers = []; selected = null; connectedTag = null; busy = false;
+    show('screen-welcome'); setStatus('Ты вышел из аккаунта');
+  };
+  document.querySelectorAll('[data-link]').forEach((btn) => {
+    btn.onclick = () => window.drebol.openLink(btn.dataset.link);
+  });
+
   $('load').onclick = async () => {
     const url = $('sub').value.trim();
     if (!url) return;
-    busy = true; render(); setStatus('Загружаю подписку…');
+    busy = true; setStatus('Загружаю подписку…');
     try {
       const r = await window.drebol.loadSubscription(url);
-      servers = r.servers;
-      selected = (servers.find(s => s.tag.includes('Автовыбор')) || servers[0]).tag;
-      setStatus('Серверов: ' + servers.length + '. Выбери и подключайся.');
+      servers = r.servers; account = null; busy = false;
+      enterMain();
     } catch (e) {
+      busy = false;
       setStatus(String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
     }
-    busy = false; render();
   };
 
   $('connect').onclick = async () => {
     if (connectedTag) {
-      busy = true; render();
-      await window.drebol.disconnect();
-      connectedTag = null; busy = false;
-      setStatus('Отключено'); render();
+      busy = true; render(); setStatus('Отключаюсь…');
+      try { await window.drebol.disconnect(); setStatus('Отключено'); }
+      catch (e) { setStatus('Ошибка отключения: ' + (e.message || e), 'err'); }
+      connectedTag = null; busy = false; render();
     } else {
       await doConnect();
     }
   };
 
-  window.drebol.onStatus((s) => { connectedTag = s.connectedTag; render(); });
+  if (window.drebol && window.drebol.onStatus) {
+    window.drebol.onStatus((s) => { connectedTag = s.connectedTag; render(); });
+  }
+  if (window.drebol && window.drebol.onAuth) {
+    window.drebol.onAuth((s) => {
+      if (s.authError) { show('screen-welcome'); setStatus(s.authError, 'err'); return; }
+      account = s.account; servers = s.servers || servers;
+      connectedTag = s.connectedTag;
+      if (account) enterMain();
+    });
+  }
 
   (async () => {
-    const saved = await window.drebol.savedUrl();
-    if (saved) { $('sub').value = saved; $('load').click(); }
-    render();
+    if (!window.drebol) {
+      show('screen-welcome');
+      setStatus('Ошибка: мост приложения не загрузился. Перезапусти Drebol VPN.', 'err');
+      return;
+    }
+    try {
+      const s = await window.drebol.authState();
+      account = s.account; servers = s.servers || []; connectedTag = s.connectedTag;
+      if (account) { enterMain(); return; }
+    } catch {}
+    show('screen-welcome');
+    setStatus('Войди, чтобы подгрузить подписку');
   })();
 </script>
 </body>

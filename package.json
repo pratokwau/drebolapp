@@ -1,1 +1,51 @@
-{"author":"Drebol VPN","build":{"appId":"tech.drebol.vpn","dmg":{"title":"Drebol VPN","window":{"height":380,"width":540}},"extraResources":[{"filter":["sing-box"],"from":"core","to":"core"}],"files":["main.js","preload.js","renderer/**","package.json"],"mac":{"category":"public.app-category.utilities","icon":"build/icon.png","identity":null,"target":["dmg"]},"productName":"Drebol VPN"},"description":"Drebol VPN — клиент для macOS","devDependencies":{"electron":"^33.2.1","electron-builder":"^25.1.8"},"license":"UNLICENSED","main":"main.js","name":"drebol-vpn","private":true,"scripts":{"dist":"electron-builder --mac dmg --universal","start":"electron ."},"version":"0.1.0"}
+{
+  "author": "Drebol VPN",
+  "build": {
+    "appId": "tech.drebol.vpn",
+    "dmg": {
+      "title": "Drebol VPN",
+      "window": {
+        "height": 380,
+        "width": 540
+      }
+    },
+    "extraResources": [
+      {
+        "filter": [
+          "sing-box"
+        ],
+        "from": "core",
+        "to": "core"
+      }
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.png",
+      "identity": null,
+      "target": [
+        "dmg"
+      ]
+    },
+    "productName": "Drebol VPN"
+  },
+  "description": "Drebol VPN — клиент для macOS",
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "UNLICENSED",
+  "main": "main.js",
+  "name": "drebol-vpn",
+  "private": true,
+  "scripts": {
+    "dist": "electron-builder --mac dmg --universal",
+    "start": "electron ."
+  },
+  "version": "0.2.0"
+}

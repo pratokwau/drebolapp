@@ -1,15 +1,16 @@
-// Drebol VPN for macOS — прототип 0.1.0
+// Drebol VPN for macOS — 0.2.0
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
 // Подключение прототипа — системный прокси macOS на mixed-inbound sing-box
 // (127.0.0.1:2412). TUN/NetworkExtension — следующий шаг, ему нужны
 // подпись Apple Developer и entitlement.
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, safeStorage } = require('electron');
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const net = require('net');
 const crypto = require('crypto');
 
 const PROXY_PORT = 2412;
@@ -71,8 +72,8 @@ function fetchSubscription(url) {
 
 function parseServers(cfg) {
   const out = (cfg.outbounds || []).filter(
-    (o) => o.tag && !['selector', 'urltest', 'direct', 'block', 'dns'].includes(o.type));
-  return out.map((o) => ({ tag: o.tag, type: o.type }));
+    (o) => o.tag && !['selector', 'direct', 'block', 'dns'].includes(o.type));
+  return out.map((o) => ({ tag: o.tag, type: o.tag.includes('Автовыбор') ? 'авто' : o.type }));
 }
 
 function buildRunConfig(cfg, tag) {
@@ -84,6 +85,15 @@ function buildRunConfig(cfg, tag) {
   } else {
     c.inbounds.forEach((i) => { if (i.type === 'mixed') { i.listen = '127.0.0.1'; i.listen_port = PROXY_PORT; } });
   }
+  // Панель отдаёт «Автовыбор» заглушкой shadowsocks 12345:1234 — для
+  // sing-box собираем настоящий urltest по реальным серверам.
+  const real = (c.outbounds || []).filter(
+    (o) => ['vless', 'hysteria2'].includes(o.type)).map((o) => o.tag);
+  c.outbounds = (c.outbounds || []).map((o) =>
+    (o.tag && o.tag.includes('Автовыбор'))
+      ? { type: 'urltest', tag: o.tag, outbounds: real,
+          url: 'https://www.gstatic.com/generate_204', interval: '3m', tolerance: 50 }
+      : o);
   const selector = (c.outbounds || []).find((o) => o.type === 'selector');
   if (selector) selector.default = tag;
   c.route = c.route || {};
@@ -175,9 +185,21 @@ async function startCore(tag) {
   core.stderr.on('data', (d) => { log += d; });
 
   const exited = new Promise((resolve) => core.once('exit', (code) => resolve(code)));
-  const ready = new Promise((resolve) => setTimeout(() => resolve('ready'), 1800));
+  const ready = (async () => {
+    for (let i = 0; i < 50; i++) {
+      const open = await new Promise((resolve) => {
+        const sock = net.connect(PROXY_PORT, '127.0.0.1');
+        sock.once('connect', () => { sock.destroy(); resolve(true); });
+        sock.once('error', () => resolve(false));
+      });
+      if (open) return 'ready';
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return 'timeout';
+  })();
   const result = await Promise.race([exited, ready]);
   if (result !== 'ready') {
+    try { core.kill('SIGKILL'); } catch {}
     core = null;
     const tail = log.trim().split('\n').slice(-3).join(' ');
     throw new Error('sing-box не стартовал. ' + tail);
@@ -190,6 +212,178 @@ async function startCore(tag) {
   sendStatus();
   return { connectedTag };
 }
+
+
+// ---------- аккаунт Drebol (та же авторизация, что в кабинете) ----------
+const CAB = 'https://cab.drebol.tech';
+let accessToken = null;   // только в памяти
+let account = null;       // {user, subscription}
+let authPoll = null;      // {pollId, timer}
+
+const sessionFile = () => path.join(userDir(), 'session.bin');
+
+function saveRefresh(token) {
+  fs.mkdirSync(userDir(), { recursive: true });
+  // safeStorage на macOS шифрует через Keychain; plain-токен на диск не пишем.
+  const data = safeStorage.isEncryptionAvailable()
+    ? safeStorage.encryptString(token)
+    : Buffer.from(token, 'utf8');
+  fs.writeFileSync(sessionFile(), data, { mode: 0o600 });
+}
+function readRefresh() {
+  try {
+    const data = fs.readFileSync(sessionFile());
+    return safeStorage.isEncryptionAvailable()
+      ? safeStorage.decryptString(data)
+      : data.toString('utf8');
+  } catch { return null; }
+}
+function clearSession() {
+  accessToken = null; account = null;
+  try { fs.unlinkSync(sessionFile()); } catch {}
+}
+
+function cabRequest(method, apiPath, body, token) {
+  return new Promise((resolve, reject) => {
+    const payload = body ? JSON.stringify(body) : null;
+    const req = https.request(CAB + apiPath, {
+      method, timeout: 20000,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
+      },
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => {
+        let parsed = null;
+        try { parsed = JSON.parse(data); } catch {}
+        resolve({ status: res.statusCode, data: parsed });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('Тайм-аут кабинета')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function refreshSession() {
+  const refresh = readRefresh();
+  if (!refresh) return false;
+  const r = await cabRequest('POST', '/api/cabinet/auth/refresh',
+                             { refresh_token: refresh });
+  if (r.status !== 200 || !r.data?.access_token) { clearSession(); return false; }
+  accessToken = r.data.access_token;
+  if (r.data.refresh_token) saveRefresh(r.data.refresh_token);
+  return true;
+}
+
+async function cabAuthed(apiPath) {
+  if (!accessToken && !(await refreshSession())) return null;
+  let r = await cabRequest('GET', apiPath, null, accessToken);
+  if (r.status === 401 && await refreshSession()) {
+    r = await cabRequest('GET', apiPath, null, accessToken);
+  }
+  return r.status === 200 ? r.data : null;
+}
+
+async function loadAccount() {
+  const me = await cabAuthed('/api/cabinet/auth/me');
+  if (!me) { clearSession(); return null; }
+  const subResp = await cabAuthed('/api/cabinet/subscription');
+  const sub = subResp?.subscription || null;
+  account = { user: me, subscription: sub };
+  if (sub?.subscription_url) {
+    config = await fetchSubscription(sub.subscription_url);
+    servers = parseServers(config);
+    const s = readSettings(); s.subUrl = sub.subscription_url; writeSettings(s);
+  }
+  return account;
+}
+
+function sendAuth(extra) {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('auth:changed',
+      { account, servers, connectedTag, ...(extra || {}) });
+  }
+}
+
+async function finishLogin(tokens) {
+  accessToken = tokens.access_token;
+  saveRefresh(tokens.refresh_token);
+  await loadAccount();
+  sendAuth();
+  return { account, servers };
+}
+
+ipcMain.handle('auth:state', async () => {
+  if (!account) {
+    try { await loadAccount(); } catch { /* нет сети — покажем вход */ }
+  }
+  return { account, servers, connectedTag };
+});
+
+ipcMain.handle('auth:start', async (_e, method) => {
+  const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start', {});
+  if (r.status !== 200 || !r.data?.poll_id) {
+    throw new Error('Кабинет недоступен, попробуй ещё раз');
+  }
+  const { poll_id, login_url } = r.data;
+  if (authPoll) clearInterval(authPoll.timer);
+  await shell.openExternal(login_url + '&method=' + encodeURIComponent(method || ''));
+  const started = Date.now();
+  authPoll = { pollId: poll_id, timer: setInterval(async () => {
+    try {
+      if (Date.now() - started > 10 * 60 * 1000) {
+        clearInterval(authPoll.timer); authPoll = null;
+        sendAuth({ authError: 'Время входа истекло, попробуй ещё раз' });
+        return;
+      }
+      const p = await cabRequest('POST', '/api/cabinet/auth/desktop/poll',
+                                 { poll_id });
+      if (p.data?.status === 'done') {
+        clearInterval(authPoll.timer); authPoll = null;
+        await finishLogin(p.data);
+      } else if (p.status === 404) {
+        clearInterval(authPoll.timer); authPoll = null;
+        sendAuth({ authError: 'Сессия входа истекла, попробуй ещё раз' });
+      }
+    } catch { /* сеть моргнула — следующий тик */ }
+  }, 2000) };
+  return { waiting: true };
+});
+
+ipcMain.handle('auth:cancel', async () => {
+  if (authPoll) { clearInterval(authPoll.timer); authPoll = null; }
+  return { ok: true };
+});
+
+ipcMain.handle('auth:logout', async () => {
+  await stopCore();
+  const refresh = readRefresh();
+  try {
+    await cabRequest('POST', '/api/cabinet/auth/logout',
+                     { refresh_token: refresh }, accessToken);
+  } catch {}
+  clearSession();
+  config = null; servers = [];
+  sendAuth();
+  return { ok: true };
+});
+
+ipcMain.handle('link:open', async (_e, name) => {
+  const links = {
+    bot: 'https://t.me/drebolvpn_bot',
+    support: 'https://t.me/drebolvpn_supbot',
+    cabinet: 'https://cab.drebol.tech',
+    site: 'https://drebol.tech',
+  };
+  if (links[name]) await shell.openExternal(links[name]);
+  return { ok: true };
+});
 
 ipcMain.handle('sub:saved', () => readSettings().subUrl || '');
 ipcMain.handle('sub:load', async (_e, url) => {
@@ -210,7 +404,7 @@ ipcMain.handle('vpn:state', () => ({ connectedTag, servers }));
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 420, height: 640, resizable: false,
+    width: 420, height: 700, resizable: false,
     title: 'Drebol VPN',
     backgroundColor: '#1a1a1a',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
@@ -218,8 +412,16 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
-app.whenReady().then(createWindow);
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+  app.whenReady().then(createWindow);
+}
 app.on('window-all-closed', async () => { await stopCore(); app.quit(); });
+let quitting = false;
 app.on('before-quit', async (e) => {
-  if (core) { e.preventDefault(); await stopCore(); app.quit(); }
+  if (!quitting && (core || proxyService)) {
+    e.preventDefault(); quitting = true;
+    await stopCore(); app.quit();
+  }
 });
