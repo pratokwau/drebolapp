@@ -50,3 +50,7 @@ xattr -cr "/Applications/Drebol VPN.app"
 npm install
 npm run dist   # electron-builder, .dmg universal
 ```
+
+## Скачать из Releases
+
+Готовый Drebol-VPN-0.2.0.dmg также прикреплён к релизу v0.2.0: https://github.com/pratokwau/drebolapp/releases — установка та же: открыть dmg, перетащить Drebol VPN в Applications, первый запуск правым кликом, затем Открыть.
