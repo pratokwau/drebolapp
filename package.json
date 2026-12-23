@@ -32,7 +32,11 @@
         "dmg"
       ]
     },
-    "productName": "Drebol VPN"
+    "productName": "Drebol VPN",
+    "electronLanguages": [
+      "en",
+      "ru"
+    ]
   },
   "description": "Drebol VPN — клиент для macOS",
   "devDependencies": {
@@ -44,8 +48,9 @@
   "name": "drebol-vpn",
   "private": true,
   "scripts": {
-    "dist": "electron-builder --mac dmg --universal",
-    "start": "electron ."
+    "start": "electron .",
+    "dist:arm64": "electron-builder --mac dmg --arm64",
+    "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.2.0"
+  "version": "0.2.1"
 }

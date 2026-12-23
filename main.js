@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.2.0
+// Drebol VPN for macOS — 0.2.1
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -38,6 +38,33 @@ function hwid() {
   return s.hwid;
 }
 
+// Человеческое имя устройства для панели/кабинета вместо generic «SFA»:
+// модель Мака + имя компьютера, например «MacBook Air · MacBook-Maxim».
+let deviceInfoCache = null;
+function deviceInfo() {
+  if (deviceInfoCache) return deviceInfoCache;
+  const os = require('os');
+  let model = '';
+  try {
+    model = require('child_process')
+      .execFileSync('/usr/sbin/sysctl', ['-n', 'hw.model'], { timeout: 3000 })
+      .toString().trim();
+  } catch {}
+  const pretty = {
+    MacBookAir: 'MacBook Air', MacBookPro: 'MacBook Pro',
+    Macmini: 'Mac mini', iMac: 'iMac', MacPro: 'Mac Pro', MacStudio: 'Mac Studio',
+  };
+  const family = Object.keys(pretty).find((k) => model.startsWith(k));
+  const modelName = family ? pretty[family] : (model || 'Mac');
+  const host = os.hostname().replace(/\.local$/, '');
+  deviceInfoCache = {
+    model: modelName,
+    name: host && host !== modelName ? `${modelName} · ${host}` : `${modelName} · macOS`,
+    osVersion: os.release(),
+  };
+  return deviceInfoCache;
+}
+
 function corePath() {
   const candidates = [
     path.join(process.resourcesPath || '', 'core', 'sing-box'),
@@ -49,7 +76,13 @@ function corePath() {
 function fetchSubscription(url) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
-      headers: { 'User-Agent': 'SFA/1.11.0', 'x-hwid': hwid() },
+      headers: {
+        'User-Agent': 'SFA/1.11.0 (Drebol VPN macOS)',
+        'x-hwid': hwid(),
+        'x-device-os': 'macOS',
+        'x-ver-os': deviceInfo().osVersion,
+        'x-device-model': deviceInfo().name,
+      },
       timeout: 20000,
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -105,6 +138,23 @@ function buildRunConfig(cfg, tag) {
       s.tag === 'local' ? { tag: 'local', type: 'local' } : s);
   }
   if (c.experimental) delete c.experimental.clash_api;
+  // Панель отдаёт cache_file относительным путём (remnawave.db): ядро
+  // пытается создать его в текущем каталоге, а бандл приложения read-only
+  // — FATAL «open remnawave.db: read-only file system». Кэш — только в
+  // userData, абсолютным путём.
+  c.experimental = c.experimental || {};
+  c.experimental.cache_file = {
+    enabled: true,
+    path: path.join(userDir(), 'cache.db'),
+    store_fakeip: true,
+  };
+  // independent_cache deprecated в sing-box 1.14 — убираем, где бы ни стоял.
+  const stripDeprecated = (o) => {
+    if (!o || typeof o !== 'object') return;
+    delete o.independent_cache;
+    Object.values(o).forEach(stripDeprecated);
+  };
+  stripDeprecated(c.dns);
   c.log = { level: 'info', timestamp: true };
   return c;
 }
@@ -179,7 +229,9 @@ async function startCore(tag) {
   if (!fs.existsSync(bin)) throw new Error('Ядро sing-box не найдено в приложении');
   try { fs.chmodSync(bin, 0o755); } catch {}
 
-  core = spawn(bin, ['run', '-c', cfgFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  // Рабочий каталог ядра — userData: ничего не пишем в бандл приложения.
+  core = spawn(bin, ['run', '-c', cfgFile],
+               { cwd: userDir(), stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   core.stdout.on('data', (d) => { log += d; });
   core.stderr.on('data', (d) => { log += d; });
@@ -201,7 +253,8 @@ async function startCore(tag) {
   if (result !== 'ready') {
     try { core.kill('SIGKILL'); } catch {}
     core = null;
-    const tail = log.trim().split('\n').slice(-3).join(' ');
+    const tail = log.replace(/\x1b\[[0-9;]*m/g, '')
+      .trim().split('\n').slice(-3).join(' ');
     throw new Error('sing-box не стартовал. ' + tail);
   }
   core.once('exit', async () => {
@@ -404,7 +457,8 @@ ipcMain.handle('vpn:state', () => ({ connectedTag, servers }));
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 420, height: 700, resizable: false,
+    width: 420, height: 700, resizable: true,
+    minWidth: 360, minHeight: 560, maxWidth: 760, maxHeight: 1080,
     title: 'Drebol VPN',
     backgroundColor: '#1a1a1a',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },

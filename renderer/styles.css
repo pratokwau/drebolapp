@@ -9,7 +9,7 @@ img { display: inline-block; }
     height: 100vh; overflow: hidden; user-select: none;
   }
   #snow { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
-  .wrap { position: relative; z-index: 2; padding: 28px 24px; display: flex; flex-direction: column; height: 100vh; }
+  .wrap { position: relative; z-index: 2; padding: 28px 24px; display: flex; flex-direction: column; height: 100vh; max-width: 560px; margin: 0 auto; width: 100%; }
   .logo { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 18px; }
   .logo img { width: 96px; height: auto; filter: drop-shadow(0 10px 24px rgba(0,0,0,.55)); }
   .logo h1 { font-size: 22px; font-weight: 800; letter-spacing: .02em; }

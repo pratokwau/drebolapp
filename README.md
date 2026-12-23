@@ -3,7 +3,7 @@
 Собственный клиент Drebol VPN, не форк. Интерфейс свой (Electron, серый
 дизайн Drebol), внутри готовое ядро [sing-box](https://github.com/SagerNet/sing-box).
 
-## Что умеет 0.2.0
+## Что умеет 0.2.1
 
 - Первое окно — «Добро пожаловать»: вход через Telegram, Яндекс ID,
   Google или код на почту. Вход открывается в системном браузере на
@@ -24,12 +24,16 @@
 
 ## Установка
 
-Скачать: https://drebol.tech/downloads/Drebol-VPN-0.2.0.dmg
+Скачать:
+- Apple Silicon (M1 и новее): https://drebol.tech/downloads/Drebol-VPN-0.2.1-arm64.dmg
+- Intel: https://drebol.tech/downloads/Drebol-VPN-0.2.1-x64.dmg
 
 Открыть dmg, перетащить «Drebol VPN» в Applications. Подписи Apple
-Developer пока нет, поэтому macOS при первом запуске может сказать
-«приложение повреждено» — это карантин Gatekeeper, а не повреждение.
-Лечение одной командой в Терминале:
+Developer пока нет (приложение подписано ad-hoc), поэтому первый запуск:
+правый клик по приложению → «Открыть» → «Открыть». Если macOS скажет
+«приложение повреждено» — это карантин Gatekeeper, а не повреждение:
+Системные настройки → Конфиденциальность и безопасность → внизу
+«Всё равно открыть». Если кнопки там нет, одна команда в Терминале:
 
 ```bash
 xattr -cr "/Applications/Drebol VPN.app"
@@ -43,14 +47,13 @@ xattr -cr "/Applications/Drebol VPN.app"
 
 ## Сборка
 
-Ядро sing-box кладётся в `core/sing-box` (universal, arm64 + x86_64),
-дальше:
+Ядро sing-box нужной архитектуры кладётся в `core/sing-box`, дальше:
 
 ```bash
 npm install
-npm run dist   # electron-builder, .dmg universal
+npm run dist:arm64   # Apple Silicon
+npm run dist:x64     # Intel
 ```
 
-## Скачать из Releases
-
-Готовый Drebol-VPN-0.2.0.dmg также прикреплён к релизу v0.2.0: https://github.com/pratokwau/drebolapp/releases — установка та же: открыть dmg, перетащить Drebol VPN в Applications, первый запуск правым кликом, затем Открыть.
+Отдельные сборки по архитектурам вдвое легче universal: приложение
+~270 МБ вместо ~600 МБ, dmg ~119 МБ вместо 217 МБ.
