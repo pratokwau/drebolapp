@@ -74,3 +74,22 @@ img { display: inline-block; }
 }
 .bottom-bar button:hover { border-color: #8a8a8a; }
 [hidden] { display: none !important; }
+
+#sub-info-card { display: flex; align-items: flex-start; gap: 10px; }
+#sub-info { flex: 1; min-width: 0; }
+.sub-actions { display: flex; gap: 6px; flex: none; }
+.sub-actions button {
+  width: 38px; height: 38px; font-size: 17px; line-height: 1;
+  background: #1a1a1a; border: 1px solid #404040; border-radius: 12px;
+}
+.sub-actions button:hover { border-color: #8a8a8a; }
+.sub-actions button:disabled { opacity: .5; cursor: default; }
+.sub-actions button.spin { animation: spin .8s linear infinite; }
+/* Компактная шапка: логотип уменьшается при прокрутке списка */
+.logo, .logo img, .logo h1, .logo p { transition: all .28s ease; }
+body.compact .logo { flex-direction: row; justify-content: center; gap: 10px; margin-bottom: 10px; }
+body.compact .logo img { width: 38px; }
+body.compact .logo h1 { font-size: 17px; }
+body.compact .logo p { display: none; }
+body.compact .wrap { padding-top: 16px; }
+.wrap { transition: padding .28s ease; }

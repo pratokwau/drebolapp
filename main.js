@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.2.1
+// Drebol VPN for macOS — 0.2.2
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -14,8 +14,12 @@ const net = require('net');
 const crypto = require('crypto');
 
 const PROXY_PORT = 2412;
+const XRAY_PORT = 2413;
 let win = null;
 let core = null;          // процесс sing-box
+let xrayCore = null;      // процесс xray (только CDN-варианты -2)
+let xrayProfiles = {};    // tag -> xray outbound'ы профиля -2
+let routingInfo = null;   // {directSuffixes, blockSuffixes} из xray-шаблона подписки
 let config = null;        // sing-box JSON из подписки
 let servers = [];         // [{tag, type}]
 let connectedTag = null;
@@ -73,11 +77,11 @@ function corePath() {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-function fetchSubscription(url) {
+function fetchSubscription(url, ua) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
       headers: {
-        'User-Agent': 'SFA/1.11.0 (Drebol VPN macOS)',
+        'User-Agent': ua || 'SFA/1.11.0 (Drebol VPN macOS)',
         'x-hwid': hwid(),
         'x-device-os': 'macOS',
         'x-ver-os': deviceInfo().osVersion,
@@ -87,14 +91,20 @@ function fetchSubscription(url) {
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        return resolve(fetchSubscription(res.headers.location));
+        return resolve(fetchSubscription(res.headers.location, ua));
       }
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { body += c; });
       res.on('end', () => {
         if (res.statusCode !== 200) return reject(new Error('Панель ответила ' + res.statusCode));
-        try { resolve(JSON.parse(body)); }
+        try {
+          // profile-update-interval — часы автообновления, которые отдаёт
+          // сама подписка (Remnawave); клиент обновляется по этому интервалу.
+          const hours = parseFloat(res.headers['profile-update-interval']);
+          resolve({ config: JSON.parse(body),
+                    updateIntervalHours: hours > 0 ? hours : null });
+        }
         catch { reject(new Error('Подписка отдала не sing-box конфиг. Проверь ссылку.')); }
       });
     });
@@ -106,7 +116,84 @@ function fetchSubscription(url) {
 function parseServers(cfg) {
   const out = (cfg.outbounds || []).filter(
     (o) => o.tag && !['selector', 'direct', 'block', 'dns'].includes(o.type));
-  return out.map((o) => ({ tag: o.tag, type: o.tag.includes('Автовыбор') ? 'авто' : o.type }));
+  return out.map((o) => ({
+    tag: o.tag,
+    type: o.tag.includes('Автовыбор') ? 'авто' : o.type,
+    host: o.server || null,
+    port: o.server_port || null,
+    transport: o.transport?.type || null,
+  }));
+}
+
+// Автообновление подписки по интервалу из её заголовков.
+let subUpdateTimer = null;
+let subUpdateIntervalHours = null;
+function scheduleSubAutoUpdate() {
+  if (subUpdateTimer) { clearInterval(subUpdateTimer); subUpdateTimer = null; }
+  if (!subUpdateIntervalHours) return;
+  const ms = Math.max(5 * 60 * 1000, subUpdateIntervalHours * 3600 * 1000);
+  subUpdateTimer = setInterval(async () => {
+    try { await refreshSubscription(); sendAuth(); }
+    catch { /* сеть моргнула — следующий интервал */ }
+  }, ms);
+}
+async function applySubscription(url) {
+  const r = await fetchSubscription(url);
+  config = r.config;
+  subUpdateIntervalHours = r.updateIntervalHours;
+  scheduleSubAutoUpdate();
+  // Второй запрос той же подписки как Happ: панель отдаёт xray-шаблон,
+  // где есть CDN-варианты -2 (VLESS XHTTP packet-up — sing-box этот
+  // транспорт не умеет, поэтому -2 обслуживает второе ядро xray)
+  // и роутинг RU-direct, которого в sing-box-шаблоне нет.
+  xrayProfiles = {}; routingInfo = null;
+  try {
+    const xr = await fetchSubscription(url, 'Happ/2.0 (Drebol VPN macOS)');
+    parseXraySubscription(xr.config);
+  } catch { /* без xray-шаблона останутся -1/-3 и базовый RU-direct */ }
+  servers = mergeServers(parseServers(config));
+  return r;
+}
+
+function parseXraySubscription(profiles) {
+  if (!Array.isArray(profiles)) return;
+  for (const prof of profiles) {
+    const tag = prof.remarks;
+    if (!tag) continue;
+    const outs = prof.outbounds || [];
+    const isCdn = outs.some((o) => o.streamSettings?.network === 'xhttp');
+    if (isCdn) xrayProfiles[tag] = outs;
+    if (!routingInfo && prof.routing?.rules) {
+      const direct = new Set(['ru', 'su', 'xn--p1ai', 'moscow', 'tatar']);
+      const block = new Set();
+      for (const rule of prof.routing.rules) {
+        for (const d of rule.domain || []) {
+          if (d.startsWith('domain:')) {
+            (rule.outboundTag === 'block' ? block : direct).add(d.slice(7));
+          }
+        }
+      }
+      routingInfo = { directSuffixes: [...direct], blockSuffixes: [...block] };
+    }
+  }
+}
+
+function mergeServers(singServers) {
+  const byTag = new Map(singServers.map((s) => [s.tag, s]));
+  for (const [tag, outs] of Object.entries(xrayProfiles)) {
+    if (byTag.has(tag)) continue;
+    const v = outs.find((o) => o.protocol === 'vless');
+    const addr = v?.settings?.vnext?.[0]?.address || v?.settings?.address;
+    const port = v?.settings?.vnext?.[0]?.port || v?.settings?.port;
+    byTag.set(tag, { tag, type: 'cdn', host: addr || null, port: port || 443, transport: 'xhttp' });
+  }
+  // Порядок: Автовыбор, затем по странам -1/-2/-3.
+  const order = (t) => t.includes('Автовыбор') ? 0
+    : t.includes('Финляндия') ? 10 : t.includes('Германия') ? 20
+    : t.includes('Франция') ? 30 : 40;
+  const num = (t) => { const m = t.match(/-\s*(\d)/); return m ? +m[1] : 0; };
+  return [...byTag.values()].sort((a, b) =>
+    order(a.tag) - order(b.tag) || num(a.tag) - num(b.tag));
 }
 
 function buildRunConfig(cfg, tag) {
@@ -127,10 +214,61 @@ function buildRunConfig(cfg, tag) {
       ? { type: 'urltest', tag: o.tag, outbounds: real,
           url: 'https://www.gstatic.com/generate_204', interval: '3m', tolerance: 50 }
       : o);
+  // CDN-вариант -2 живёт в xray на 127.0.0.1:XRAY_PORT, sing-box
+  // ходит в него socks-outbound'ом — роутинг и прокси единые.
+  const isCdn = !!xrayProfiles[tag];
+  c.outbounds.push({ type: 'socks', tag: 'cdn-xray', server: '127.0.0.1',
+                     server_port: XRAY_PORT, version: '5' });
+  if (!c.outbounds.some((o) => o.tag === 'block')) {
+    c.outbounds.push({ type: 'block', tag: 'block' });
+  }
   const selector = (c.outbounds || []).find((o) => o.type === 'selector');
-  if (selector) selector.default = tag;
+  if (selector) {
+    selector.outbounds = [...new Set([...(selector.outbounds || []), 'cdn-xray'])];
+    selector.default = isCdn ? 'cdn-xray' : tag;
+  }
+  // Роутинг из подписки (xray-шаблон): русские сайты напрямую,
+  // остальное через VPN. В sing-box-шаблоне панели этих правил нет,
+  // поэтому собираем сами: суффиксы из подписки + rule_set
+  // geosite-category-ru / geoip-ru.
+  const directSuffixes = routingInfo?.directSuffixes ||
+    ['ru', 'su', 'xn--p1ai', 'moscow', 'tatar'];
+  const blockSuffixes = routingInfo?.blockSuffixes || [];
   c.route = c.route || {};
   c.route.auto_detect_interface = true;
+  // rule_set лежат в бандле: ядро не должно зависеть от доступности
+  // GitHub при старте (initial rule-set failure роняет sing-box).
+  const ruleFile = (name) => {
+    const candidates = [
+      path.join(process.resourcesPath || '', 'core', name),
+      path.join(__dirname, 'core', name),
+    ];
+    return candidates.find((x) => fs.existsSync(x)) || candidates[0];
+  };
+  c.route.rule_set = [
+    { tag: 'geosite-category-ru', type: 'local', format: 'binary',
+      path: ruleFile('geosite-category-ru.srs') },
+    { tag: 'geoip-ru', type: 'local', format: 'binary',
+      path: ruleFile('geoip-ru.srs') },
+  ];
+  c.route.rules = [
+    { action: 'sniff' },
+    { action: 'hijack-dns', protocol: 'dns' },
+    { ip_is_private: true, outbound: 'direct' },
+    ...(blockSuffixes.length
+      ? [{ domain_suffix: blockSuffixes, outbound: 'block' }] : []),
+    { domain_suffix: directSuffixes, outbound: 'direct' },
+    { rule_set: ['geosite-category-ru', 'geoip-ru'], outbound: 'direct' },
+  ];
+  c.route.final = selector ? selector.tag : (isCdn ? 'cdn-xray' : tag);
+  // RU-домены резолвим локально, остальные — как в подписке.
+  if (c.dns && Array.isArray(c.dns.rules)) {
+    c.dns.rules = [
+      { domain_suffix: directSuffixes, server: 'local' },
+      { rule_set: 'geosite-category-ru', server: 'local' },
+      ...c.dns.rules,
+    ];
+  }
   // Bootstrap-резолвер доменов нод — системный DNS Мака: надёжнее, чем
   // UDP до 1.1.1.1, который часть провайдеров режет.
   if (c.dns && Array.isArray(c.dns.servers)) {
@@ -205,8 +343,78 @@ function sendStatus() {
   }
 }
 
+function xrayPath() {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'core', 'xray'),
+    path.join(__dirname, 'core', 'xray'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+// Конфиг xray для CDN-профиля: socks-inbound на XRAY_PORT, outbound'ы
+// из подписки. Новый xray убрал settings.vnext — конвертируем в flat.
+function buildXrayConfig(tag) {
+  const outs = JSON.parse(JSON.stringify(xrayProfiles[tag] || []));
+  for (const o of outs) {
+    const st = o.settings || {};
+    if (Array.isArray(st.vnext)) {
+      const v = st.vnext[0], u = v.users[0];
+      o.settings = { address: v.address, port: v.port, id: u.id,
+                     encryption: u.encryption || 'none', flow: u.flow || '' };
+    }
+  }
+  return {
+    log: { loglevel: 'warning' },
+    inbounds: [{ tag: 'socks-in', protocol: 'socks', listen: '127.0.0.1',
+                 port: XRAY_PORT, settings: { udp: true } }],
+    outbounds: outs,
+  };
+}
+
+async function waitPort(port, tries = 50) {
+  for (let i = 0; i < tries; i++) {
+    const open = await new Promise((resolve) => {
+      const sock = net.connect(port, '127.0.0.1');
+      sock.once('connect', () => { sock.destroy(); resolve(true); });
+      sock.once('error', () => resolve(false));
+    });
+    if (open) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
+async function startXray(tag) {
+  const bin = xrayPath();
+  if (!fs.existsSync(bin)) throw new Error('Ядро xray не найдено в приложении');
+  try { fs.chmodSync(bin, 0o755); } catch {}
+  const cfgFile = path.join(userDir(), 'xray.json');
+  fs.mkdirSync(userDir(), { recursive: true });
+  fs.writeFileSync(cfgFile, JSON.stringify(buildXrayConfig(tag), null, 2),
+                   { mode: 0o600 });
+  xrayCore = spawn(bin, ['run', '-c', cfgFile],
+                   { cwd: userDir(), stdio: ['ignore', 'pipe', 'pipe'] });
+  let log = '';
+  xrayCore.stdout.on('data', (d) => { log += d; });
+  xrayCore.stderr.on('data', (d) => { log += d; });
+  const exited = new Promise((r) => xrayCore.once('exit', (c) => r(c)));
+  const ready = waitPort(XRAY_PORT).then((ok) => ok ? 'ready' : 'timeout');
+  const result = await Promise.race([exited, ready]);
+  if (result !== 'ready') {
+    try { xrayCore.kill('SIGKILL'); } catch {}
+    xrayCore = null;
+    const tail = log.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').slice(-3).join(' ');
+    throw new Error('xray не стартовал. ' + tail);
+  }
+}
+
 async function stopCore() {
   await setSystemProxy(false);
+  if (xrayCore) {
+    const p = xrayCore; xrayCore = null;
+    p.kill('SIGTERM');
+    setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 3000);
+  }
   if (core) {
     const p = core; core = null; connectedTag = null;
     p.kill('SIGTERM');
@@ -220,6 +428,7 @@ async function stopCore() {
 async function startCore(tag) {
   if (!config) throw new Error('Сначала загрузи подписку');
   await stopCore();
+  if (xrayProfiles[tag]) await startXray(tag);
   const runCfg = buildRunConfig(config, tag);
   const cfgFile = path.join(userDir(), 'sing-box.json');
   fs.mkdirSync(userDir(), { recursive: true });
@@ -258,7 +467,7 @@ async function startCore(tag) {
     throw new Error('sing-box не стартовал. ' + tail);
   }
   core.once('exit', async () => {
-    if (connectedTag) { connectedTag = null; core = null; await setSystemProxy(false); sendStatus(); }
+    if (connectedTag) { connectedTag = null; core = null; await stopCore(); sendStatus(); }
   });
   connectedTag = tag;
   await setSystemProxy(true);
@@ -323,12 +532,23 @@ function cabRequest(method, apiPath, body, token) {
   });
 }
 
+// Сессия живёт бесконечно: refresh-токен без срока, access обновляется
+// прозрачно. Чистим сессию ТОЛЬКО при явном отказе сервера (401/403 —
+// устройство удалено/сессия отозвана). Сетевой сбой или 5xx сессию
+// не убивают — раньше любой сбой выкидывал на экран входа.
+let sessionRevoked = false;
 async function refreshSession() {
   const refresh = readRefresh();
   if (!refresh) return false;
-  const r = await cabRequest('POST', '/api/cabinet/auth/refresh',
-                             { refresh_token: refresh });
-  if (r.status !== 200 || !r.data?.access_token) { clearSession(); return false; }
+  let r;
+  try {
+    r = await cabRequest('POST', '/api/cabinet/auth/refresh',
+                         { refresh_token: refresh, hwid: hwid() });
+  } catch { return false; }  // нет сети — сессия на месте
+  if (r.status === 401 || r.status === 403) {
+    sessionRevoked = true; clearSession(); return false;
+  }
+  if (r.status !== 200 || !r.data?.access_token) return false;
   accessToken = r.data.access_token;
   if (r.data.refresh_token) saveRefresh(r.data.refresh_token);
   return true;
@@ -345,15 +565,28 @@ async function cabAuthed(apiPath) {
 
 async function loadAccount() {
   const me = await cabAuthed('/api/cabinet/auth/me');
-  if (!me) { clearSession(); return null; }
+  if (!me) {
+    if (sessionRevoked) { clearSession(); return null; }
+    // Сеть/сервер недоступны, но сессия есть — главный экран по снимку.
+    const cache = readSettings().accountCache;
+    if (cache && readRefresh()) {
+      account = cache;
+      const url = readSettings().subUrl;
+      if (url && !config) { try { await applySubscription(url); } catch {} }
+      return account;
+    }
+    return null;
+  }
   const subResp = await cabAuthed('/api/cabinet/subscription');
   const sub = subResp?.subscription || null;
   account = { user: me, subscription: sub };
   if (sub?.subscription_url) {
-    config = await fetchSubscription(sub.subscription_url);
-    servers = parseServers(config);
+    await applySubscription(sub.subscription_url);
     const s = readSettings(); s.subUrl = sub.subscription_url; writeSettings(s);
   }
+  // Снимок аккаунта без токенов: при сетевом сбое на старте показываем
+  // главный экран, а не выкидываем на вход.
+  const st = readSettings(); st.accountCache = account; writeSettings(st);
   return account;
 }
 
@@ -380,7 +613,7 @@ ipcMain.handle('auth:state', async () => {
 });
 
 ipcMain.handle('auth:start', async (_e, method) => {
-  const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start', {});
+  const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start', { hwid: hwid() });
   if (r.status !== 200 || !r.data?.poll_id) {
     throw new Error('Кабинет недоступен, попробуй ещё раз');
   }
@@ -444,13 +677,64 @@ ipcMain.handle('sub:load', async (_e, url) => {
   if (!/^https:\/\/(sub|key)\.drbl\.tech\//.test(clean)) {
     throw new Error('Нужна ссылка подписки Drebol: https://sub.drbl.tech/…');
   }
-  config = await fetchSubscription(clean);
-  servers = parseServers(config);
+  await applySubscription(clean);
   if (!servers.length) throw new Error('В подписке нет серверов');
   const s = readSettings(); s.subUrl = clean; writeSettings(s);
   sendStatus();
   return { servers };
 });
+async function refreshSubscription() {
+  const wasConnected = connectedTag;
+  if (account) {
+    const fresh = await loadAccount();
+    if (!fresh) throw new Error('Сессия завершена — войди заново');
+  } else {
+    const url = readSettings().subUrl;
+    if (!url) throw new Error('Нет подписки для обновления');
+    await applySubscription(url);
+  }
+  if (!servers.length) throw new Error('В подписке нет серверов');
+  // Подключены — переподключаемся на тот же сервер с новым конфигом.
+  if (wasConnected && servers.some((s) => s.tag === wasConnected)) {
+    await startCore(wasConnected);
+  }
+  return { account, servers, connectedTag };
+}
+ipcMain.handle('sub:refresh', async () => refreshSubscription());
+
+// Пинг: время TCP-подключения до хоста:порта сервера из конфига
+// (для Hysteria2/UDP — TCP до 443 того же хоста: меряется задержка
+// до сервера, а не внутри туннеля). Лимит 5 секунд на сервер.
+function tcpPing(host, port) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const sock = net.connect({ host, port });
+    const done = (ms) => { try { sock.destroy(); } catch {} resolve(ms); };
+    sock.setTimeout(5000);
+    sock.once('connect', () => done(Date.now() - started));
+    sock.once('timeout', () => done(null));
+    sock.once('error', () => done(null));
+  });
+}
+ipcMain.handle('vpn:ping', async () => {
+  const results = {};
+  await Promise.all(servers.map(async (s) => {
+    if (s.tag.includes('Автовыбор')) {
+      const members = servers.filter((x) => x.host && !x.tag.includes('Автовыбор'));
+      const times = await Promise.all(members.map((m) =>
+        tcpPing(m.host, m.type === 'hysteria2' ? 443 : (m.port || 443))));
+      const ok = times.filter((t) => t != null);
+      results[s.tag] = ok.length ? Math.min(...ok) : null;
+    } else if (s.host) {
+      results[s.tag] = await tcpPing(s.host,
+        s.type === 'hysteria2' ? 443 : (s.port || 443));
+    } else {
+      results[s.tag] = null;
+    }
+  }));
+  return results;
+});
+
 ipcMain.handle('vpn:connect', async (_e, tag) => startCore(tag));
 ipcMain.handle('vpn:disconnect', async () => { await stopCore(); return { connectedTag }; });
 ipcMain.handle('vpn:state', () => ({ connectedTag, servers }));

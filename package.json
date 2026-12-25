@@ -52,5 +52,5 @@
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.2.1"
+  "version": "0.2.2"
 }

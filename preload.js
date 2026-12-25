@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('drebol', {
   onAuth: (cb) => ipcRenderer.on('auth:changed', (_e, s) => cb(s)),
   // subscription / vpn
   loadSubscription: (url) => ipcRenderer.invoke('sub:load', url),
+  refreshSubscription: () => ipcRenderer.invoke('sub:refresh'),
+  pingServers: () => ipcRenderer.invoke('vpn:ping'),
   connect: (tag) => ipcRenderer.invoke('vpn:connect', tag),
   disconnect: () => ipcRenderer.invoke('vpn:disconnect'),
   state: () => ipcRenderer.invoke('vpn:state'),

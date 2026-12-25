@@ -45,7 +45,13 @@
 
   <!-- Главный экран -->
   <div id="screen-main" class="screen" hidden>
-    <div class="card" id="sub-info"></div>
+    <div class="card" id="sub-info-card">
+      <div id="sub-info"></div>
+      <div class="sub-actions">
+        <button id="ping-btn" title="Проверить пинг серверов">📶</button>
+        <button id="refresh-btn" title="Обновить подписку">🔄</button>
+      </div>
+    </div>
     <div id="servers"></div>
     <button id="connect" disabled>Подключить</button>
   </div>
@@ -58,7 +64,6 @@
     <button data-link="cabinet">Кабинет</button>
     <button id="logout" hidden>Выйти</button>
   </div>
-  <div class="hint">Drebol VPN 0.2.1 · системный прокси · ядро sing-box</div>
 </div>
 
 <script>
@@ -87,7 +92,7 @@
   })(0);
 
   const $ = (id) => document.getElementById(id);
-  let servers = [], selected = null, connectedTag = null, busy = false, account = null;
+  let servers = [], selected = null, connectedTag = null, busy = false, account = null, pings = {}, pinging = false;
 
   function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = cls || ''; }
   function show(screen) {
@@ -138,7 +143,11 @@
       div.className = 'server' + (s.tag === selected ? ' selected' : '') + (s.tag === connectedTag ? ' live' : '');
       div.innerHTML = '<span class="name"><span class="dot"></span></span><span class="proto"></span>';
       div.querySelector('.name').append(document.createTextNode(s.tag));
-      div.querySelector('.proto').textContent = s.type;
+      const ping = pings[s.tag];
+      div.querySelector('.proto').textContent =
+        pinging && ping === undefined ? '…' :
+        ping != null ? ping + ' мс' :
+        ping === null ? 'нет ответа' : s.type;
       div.onclick = async () => {
         selected = s.tag; render();
         if (connectedTag && connectedTag !== s.tag && !busy) await doConnect();
@@ -200,6 +209,38 @@
   document.querySelectorAll('[data-link]').forEach((btn) => {
     btn.onclick = () => window.drebol.openLink(btn.dataset.link);
   });
+
+  $('refresh-btn').onclick = async () => {
+    const btn = $('refresh-btn');
+    btn.disabled = true; btn.classList.add('spin');
+    setStatus('Обновляю подписку…');
+    try {
+      const r = await window.drebol.refreshSubscription();
+      account = r.account || account; servers = r.servers || servers;
+      connectedTag = r.connectedTag;
+      if (selected && !servers.some(s => s.tag === selected)) selected = null;
+      enterMain(); setStatus('Подписка обновлена', 'ok');
+    } catch (e) {
+      setStatus('Не удалось обновить: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
+    }
+    btn.disabled = false; btn.classList.remove('spin');
+  };
+  $('ping-btn').onclick = async () => {
+    const btn = $('ping-btn');
+    btn.disabled = true; pinging = true; pings = {}; render();
+    setStatus('Проверяю пинг серверов…');
+    try {
+      pings = await window.drebol.pingServers();
+      setStatus('Пинг проверен', 'ok');
+    } catch (e) {
+      setStatus('Не удалось проверить пинг: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
+    }
+    pinging = false; btn.disabled = false; render();
+  };
+  // Компактная шапка при прокрутке списка стран.
+  $('servers').addEventListener('scroll', (e) => {
+    document.body.classList.toggle('compact', e.target.scrollTop > 12);
+  }, { passive: true });
 
   $('load').onclick = async () => {
     const url = $('sub').value.trim();
