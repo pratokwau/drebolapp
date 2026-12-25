@@ -49,10 +49,12 @@
     "mac": {
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
-      "identity": null,
+      "identity": "-",
       "target": [
         "dmg"
-      ]
+      ],
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
     },
     "productName": "Drebol VPN",
     "electronLanguages": [
@@ -74,5 +76,5 @@
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.2.4"
+  "version": "0.3.0"
 }

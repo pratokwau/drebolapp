@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.2.4
+// Drebol VPN for macOS — 0.3.0
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
