@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.2.0";
+    static final String VERSION = "0.2.1";
     static final String CAB = "https://cab.drebol.tech";
     static final int XRAY_PORT = 2413;
     static final int CLASH_PORT = 2414;
@@ -375,6 +375,8 @@ final class Core {
     JSONObject authStart(String method) throws Exception {
         JSONObject b = new JSONObject();
         b.put("hwid", store.hwid());
+        // Кабинет после входа вернёт браузер в приложение (drebol://auth/done).
+        b.put("platform", "android");
         Resp r = cab("POST", "/api/cabinet/auth/desktop/start", b, null);
         if (r.status != 200 || r.json == null || !r.json.has("poll_id")) {
             throw new Exception("Кабинет недоступен, попробуй ещё раз");
@@ -386,6 +388,7 @@ final class Core {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(intent);
         authPolling = true;
+        authPollId = pollId;
         io.execute(() -> {
             long started = System.currentTimeMillis();
             while (authPolling) {
@@ -397,24 +400,7 @@ final class Core {
                         sendAuth(extra);
                         return;
                     }
-                    JSONObject pb = new JSONObject();
-                    pb.put("poll_id", pollId);
-                    Resp p = cab("POST", "/api/cabinet/auth/desktop/poll", pb, null);
-                    if (p.json != null && "done".equals(p.json.optString("status"))) {
-                        authPolling = false;
-                        sessionRevoked = false;
-                        accessToken = p.json.optString("access_token");
-                        store.saveRefresh(p.json.optString("refresh_token"));
-                        loadAccount();
-                        sendAuth(null);
-                        return;
-                    } else if (p.status == 404) {
-                        authPolling = false;
-                        JSONObject extra = new JSONObject();
-                        extra.put("authError", "Сессия входа истекла, попробуй ещё раз");
-                        sendAuth(extra);
-                        return;
-                    }
+                    if (pollAuthOnce(pollId)) return;
                 } catch (Exception ignored) {}
                 try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
             }
@@ -425,6 +411,51 @@ final class Core {
     }
 
     void authCancel() { authPolling = false; }
+
+    private volatile String authPollId;
+
+    /** Один опрос входа. true — вход завершён или истёк, опрос окончен. */
+    private boolean pollAuthOnce(String pollId) throws Exception {
+        JSONObject pb = new JSONObject();
+        pb.put("poll_id", pollId);
+        Resp p = cab("POST", "/api/cabinet/auth/desktop/poll", pb, null);
+        if (p.json != null && "done".equals(p.json.optString("status"))) {
+            synchronized (this) {
+                if (!authPolling) return true;
+                authPolling = false;
+            }
+            sessionRevoked = false;
+            accessToken = p.json.optString("access_token");
+            store.saveRefresh(p.json.optString("refresh_token"));
+            loadAccount();
+            sendAuth(null);
+            return true;
+        } else if (p.status == 404) {
+            synchronized (this) {
+                if (!authPolling) return true;
+                authPolling = false;
+            }
+            JSONObject extra = new JSONObject();
+            extra.put("authError", "Сессия входа истекла, попробуй ещё раз");
+            sendAuth(extra);
+            return true;
+        }
+        return false;
+    }
+
+    /** Браузер вернул в приложение после входа (drebol://auth/done):
+     *  забираем сессию сразу, не дожидаясь очередного опроса. */
+    void authReturnFromBrowser() {
+        String pollId = authPollId;
+        if (!authPolling || pollId == null) return;
+        io.execute(() -> {
+            for (int i = 0; i < 10 && authPolling; i++) {
+                try { if (pollAuthOnce(pollId)) return; }
+                catch (Exception ignored) {}
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+            }
+        });
+    }
 
     void logout() throws Exception {
         disconnect();
@@ -1007,7 +1038,25 @@ final class Core {
         Intent intent = new Intent(ctx, DrebolVpnService.class);
         intent.setAction(DrebolVpnService.ACTION_START);
         intent.putExtra("tag", tag);
-        ctx.startForegroundService(intent);
+        // Первый запуск: системный диалог разрешения VPN уводит приложение
+        // в фон, и startForegroundService из фона на Android 12+ роняет
+        // процесс (ForegroundServiceStartNotAllowedException). Ждём, пока
+        // приложение снова на переднем плане, с повторами.
+        Exception startError = null;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            try {
+                ctx.startForegroundService(intent);
+                startError = null;
+                break;
+            } catch (Exception e) {
+                startError = e;
+                Thread.sleep(500);
+            }
+        }
+        if (startError != null) {
+            stopXray();
+            throw new Exception("VPN не стартовал. Открой приложение и нажми «Подключить» ещё раз");
+        }
         long deadline = System.currentTimeMillis() + 20000;
         synchronized (vpnLock) {
             while (!vpnRunning && vpnError == null

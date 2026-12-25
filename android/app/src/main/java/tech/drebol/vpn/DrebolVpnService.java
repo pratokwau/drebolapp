@@ -81,7 +81,16 @@ public class DrebolVpnService extends VpnService
         }
         if (intent != null && ACTION_START.equals(intent.getAction())) {
             currentTag = intent.getStringExtra("tag");
-            startForeground(NOTIFICATION_ID, buildNotification(currentTag));
+            try {
+                startForeground(NOTIFICATION_ID, buildNotification(currentTag));
+            } catch (Exception e) {
+                Log.e(TAG, "startForeground failed", e);
+                if (Core.instance != null) {
+                    Core.instance.onVpnError("VPN не стартовал. Открой приложение и попробуй ещё раз");
+                }
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             new Thread(() -> {
                 try {
                     startCore();

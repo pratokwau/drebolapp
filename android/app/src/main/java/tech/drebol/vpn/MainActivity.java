@@ -77,6 +77,23 @@ public class MainActivity extends Activity {
         });
 
         webView.loadUrl("file:///android_asset/www/index.html");
+        handleAuthReturn(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAuthReturn(intent);
+    }
+
+    /** Возврат из браузера после входа: drebol://auth/done */
+    private void handleAuthReturn(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        if ("drebol".equals(intent.getData().getScheme())
+                && "auth".equals(intent.getData().getHost()) && core != null) {
+            core.authReturnFromBrowser();
+        }
     }
 
     @Override
@@ -118,6 +135,14 @@ public class MainActivity extends Activity {
 
     /** Разрешение Android на VPN: системный диалог, ждём ответ. */
     boolean ensureVpnPermission() throws Exception {
+        // Уведомление о подключении на Android 13+ требует разрешения,
+        // спрашиваем до диалога VPN, чтобы диалоги не спорили.
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            runOnUiThread(() -> requestPermissions(
+                    new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1002));
+        }
         Intent prepare = VpnService.prepare(this);
         if (prepare == null) return true;
         vpnPermissionLatch = new CountDownLatch(1);
