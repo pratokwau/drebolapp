@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.3.0
+// Drebol VPN for macOS — 0.3.1
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -39,11 +39,15 @@ const userDir = () => (app ? app.getPath('userData')
 const onIpc = (channel, fn) => { if (ipcMain) ipcMain.handle(channel, fn); };
 const settingsFile = () => path.join(userDir(), 'settings.json');
 
+let settingsCache = null;
 function readSettings() {
-  try { return JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); }
-  catch { return {}; }
+  if (settingsCache) return settingsCache;
+  try { settingsCache = JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); }
+  catch { settingsCache = {}; }
+  return settingsCache;
 }
 function writeSettings(s) {
+  settingsCache = s;
   fs.mkdirSync(userDir(), { recursive: true });
   fs.writeFileSync(settingsFile(), JSON.stringify(s, null, 2));
 }
@@ -75,12 +79,15 @@ let deviceInfoCache = null;
 function deviceInfo() {
   if (deviceInfoCache) return deviceInfoCache;
   const os = require('os');
-  let model = '';
-  try {
-    model = require('child_process')
-      .execFileSync('/usr/sbin/sysctl', ['-n', 'hw.model'], { timeout: 3000 })
-      .toString().trim();
-  } catch {}
+  let model = readSettings().deviceModel || '';
+  if (!model) {
+    try {
+      model = require('child_process')
+        .execFileSync('/usr/sbin/sysctl', ['-n', 'hw.model'], { timeout: 1000 })
+        .toString().trim();
+      if (model) { const st = readSettings(); st.deviceModel = model; writeSettings(st); }
+    } catch {}
+  }
   const pretty = {
     MacBookAir: 'MacBook Air', MacBookPro: 'MacBook Pro',
     Macmini: 'Mac mini', iMac: 'iMac', MacPro: 'Mac Pro', MacStudio: 'Mac Studio',
@@ -165,7 +172,12 @@ function scheduleSubAutoUpdate() {
   }, ms);
 }
 async function applySubscription(url) {
-  const r = await fetchSubscription(url);
+  // SFA и Happ запрашиваем параллельно: раньше два запроса шли друг за
+  // другом и холодный старт платил два RTT подряд.
+  const [r, xr] = await Promise.all([
+    fetchSubscription(url),
+    fetchSubscription(url, 'Happ/2.0 (Drebol VPN macOS)').catch(() => null),
+  ]);
   config = r.config;
   subUpdateIntervalHours = r.updateIntervalHours;
   scheduleSubAutoUpdate();
@@ -174,11 +186,11 @@ async function applySubscription(url) {
   // транспорт не умеет, поэтому -2 обслуживает второе ядро xray)
   // и роутинг RU-direct, которого в sing-box-шаблоне нет.
   xrayProfiles = {}; routingInfo = null;
-  try {
-    const xr = await fetchSubscription(url, 'Happ/2.0 (Drebol VPN macOS)');
-    parseXraySubscription(xr.config);
-  } catch { /* без xray-шаблона останутся -1/-3 и базовый RU-direct */ }
+  if (xr) { try { parseXraySubscription(xr.config); } catch {} }
   servers = mergeServers(parseServers(config));
+  // Снимок списка серверов (без ключей конфига): следующий старт сразу
+  // покажет главный экран из кэша, сеть догонит в фоне.
+  const st = readSettings(); st.serversCache = servers; writeSettings(st);
   return r;
 }
 
@@ -570,6 +582,12 @@ function readRefresh() {
 function clearSession() {
   accessToken = null; account = null;
   try { fs.unlinkSync(sessionFile()); } catch {}
+  try {
+    const st = readSettings();
+    if (st.accountCache || st.serversCache) {
+      delete st.accountCache; delete st.serversCache; writeSettings(st);
+    }
+  } catch {}
 }
 
 function cabRequest(method, apiPath, body, token) {
@@ -631,30 +649,65 @@ async function cabAuthed(apiPath) {
 }
 
 async function loadAccount() {
-  const me = await cabAuthed('/api/cabinet/auth/me');
-  if (!me) {
+  // me и subscription параллельно после одного refresh: раньше цепочка
+  // refresh -> me -> subscription -> подписка SFA -> подписка Happ
+  // платила пять RTT подряд (те самые ~10 секунд на слабом канале).
+  if (!accessToken && !(await refreshSession())) {
     if (sessionRevoked) { clearSession(); return null; }
-    // Сеть/сервер недоступны, но сессия есть — главный экран по снимку.
     const cache = readSettings().accountCache;
     if (cache && readRefresh()) {
       account = cache;
+      if (!servers.length) servers = readSettings().serversCache || [];
       const url = readSettings().subUrl;
       if (url && !config) { try { await applySubscription(url); } catch {} }
       return account;
     }
     return null;
   }
-  const subResp = await cabAuthed('/api/cabinet/subscription');
-  const sub = subResp?.subscription || null;
-  account = { user: me, subscription: sub };
+  const [me, subResp] = await Promise.all([
+    cabRequest('GET', '/api/cabinet/auth/me', null, accessToken),
+    cabRequest('GET', '/api/cabinet/subscription', null, accessToken),
+  ]);
+  if (me.status === 401 || subResp.status === 401) {
+    if (await refreshSession()) return loadAccount();
+    if (sessionRevoked) { clearSession(); return null; }
+  }
+  if (me.status !== 200 || !me.data) {
+    if (sessionRevoked) { clearSession(); return null; }
+    const cache = readSettings().accountCache;
+    if (cache && readRefresh()) {
+      account = cache;
+      if (!servers.length) servers = readSettings().serversCache || [];
+      const url = readSettings().subUrl;
+      if (url && !config) { try { await applySubscription(url); } catch {} }
+      return account;
+    }
+    return null;
+  }
+  const sub = subResp.status === 200 ? (subResp.data?.subscription || null) : null;
+  account = { user: me.data, subscription: sub };
   if (sub?.subscription_url) {
     await applySubscription(sub.subscription_url);
-    const s = readSettings(); s.subUrl = sub.subscription_url; writeSettings(s);
+    const st = readSettings(); st.subUrl = sub.subscription_url; writeSettings(st);
   }
-  // Снимок аккаунта без токенов: при сетевом сбое на старте показываем
-  // главный экран, а не выкидываем на вход.
+  // Снимок аккаунта без токенов: следующий старт — сразу главный экран.
   const st = readSettings(); st.accountCache = account; writeSettings(st);
   return account;
+}
+
+// Фоновое обновление аккаунта/подписки после мгновенного старта из кэша.
+let accountRefreshPromise = null;
+function refreshAccountInBackground() {
+  if (accountRefreshPromise) return accountRefreshPromise;
+  accountRefreshPromise = (async () => {
+    try {
+      const fresh = await loadAccount();
+      if (fresh) sendAuth();
+      else if (sessionRevoked) sendAuth({ sessionRevoked: true });
+    } catch { /* сеть моргнула — остаёмся на кэше */ }
+    finally { accountRefreshPromise = null; }
+  })();
+  return accountRefreshPromise;
 }
 
 function sendAuth(extra) {
@@ -673,10 +726,23 @@ async function finishLogin(tokens) {
 }
 
 onIpc('auth:state', async () => {
-  if (!account) {
-    try { await loadAccount(); } catch { /* нет сети — покажем вход */ }
+  // Мгновенный старт: сохранённая сессия = сразу главный экран из
+  // локального снимка, сеть обновляет данные в фоне. Меню входа при
+  // живом токене не показываем вообще.
+  if (account) return { account, servers, connectedTag, connectedAt };
+  const hasSession = !!readRefresh();
+  if (!hasSession) return { account: null, servers: [], connectedTag, connectedAt, hasSession: false };
+  const cache = readSettings().accountCache;
+  if (cache) {
+    account = cache;
+    if (!servers.length) servers = readSettings().serversCache || [];
+    refreshAccountInBackground();
+    return { account, servers, connectedTag, connectedAt, hasSession: true };
   }
-  return { account, servers, connectedTag, connectedAt };
+  // Токен есть, снимка ещё нет (первый старт после входа старой версией):
+  // экран загрузки, не welcome; фоновая загрузка пришлёт auth:changed.
+  refreshAccountInBackground();
+  return { account: null, servers: [], connectedTag, connectedAt, hasSession: true, loading: true };
 });
 
 onIpc('auth:start', async (_e, method) => {
@@ -723,6 +789,7 @@ onIpc('auth:logout', async () => {
   } catch {}
   clearSession();
   config = null; servers = [];
+  const st = readSettings(); delete st.accountCache; delete st.serversCache; writeSettings(st);
   sendAuth();
   return { ok: true };
 });
@@ -898,10 +965,13 @@ function createWindow() {
     width: 420, height: 700, resizable: true,
     minWidth: 360, minHeight: 560, maxWidth: 760, maxHeight: 1080,
     title: 'Drebol VPN',
+    show: false,
     backgroundColor: '#1a1a1a',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  // Показываем окно, когда первый кадр готов: без вспышки пустого окна.
+  win.once('ready-to-show', () => win.show());
 }
 
 if (app) {
@@ -916,12 +986,15 @@ if (app) {
       }
       // Автопроверка обновлений при запуске (если включена в настройках).
       if (prefs().autoUpdateCheck) {
-        try {
-          const u = await checkUpdate();
-          if (u.available && win && !win.isDestroyed()) {
-            win.webContents.send('update:available', u);
-          }
-        } catch { /* нет сети — молча */ }
+        // Не конкурируем со стартом за сеть/CPU — проверка через 6 секунд.
+        setTimeout(async () => {
+          try {
+            const u = await checkUpdate();
+            if (u.available && win && !win.isDestroyed()) {
+              win.webContents.send('update:available', u);
+            }
+          } catch { /* нет сети — молча */ }
+        }, 6000);
       }
     });
   }

@@ -10,7 +10,7 @@
 <button id="settings-btn" title="Настройки">⚙️</button>
 <div class="wrap">
   <div class="logo">
-    <img src="pillow.png" alt="Drebol">
+    <div class="logo-img-wrap"><img src="pillow.png" alt="Drebol"></div>
     <h1>Drebol VPN</h1>
   </div>
 
@@ -21,8 +21,15 @@
     <div class="stat right"><span class="stat-label">⬆ Отдача</span><span id="speed-up">—</span></div>
   </div>
 
+  <!-- Загрузка: показывается, пока проверяется сохранённая сессия.
+       Меню входа при живом токене не мелькает. -->
+  <div id="screen-loading" class="screen">
+    <h2 class="welcome-title">Загружаю…</h2>
+    <div class="spinner"></div>
+  </div>
+
   <!-- Экран входа -->
-  <div id="screen-welcome" class="screen">
+  <div id="screen-welcome" class="screen" hidden>
     <h2 class="welcome-title">Добро пожаловать</h2>
     <p class="welcome-sub">Войди в свой аккаунт Drebol — подписка подгрузится сама</p>
     <button class="login-btn" data-method="telegram">Войти через Telegram</button>
@@ -106,40 +113,50 @@
 </div>
 
 <script>
-  // Лёгкий снег: мало хлопьев, пауза когда окно скрыто — CPU не грузим.
+  // Лёгкий снег: спрайт снежинки рисуется один раз, дальше только
+  // drawImage; 18 хлопьев и 30 fps вместо 26 хлопьев с 18 линиями
+  // каждая на 60 fps — в разы меньше работы на слабом Маке.
   const cv = document.getElementById('snow'), ctx = cv.getContext('2d');
-  let W, H, flakes = [], snowOn = true;
+  const sprite = document.createElement('canvas');
+  sprite.width = sprite.height = 24;
+  (function drawSprite() {
+    const c = sprite.getContext('2d');
+    c.translate(12, 12); c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1;
+    c.beginPath();
+    for (let a = 0; a < 6; a++) {
+      const ang = a * Math.PI / 3, ex = Math.cos(ang) * 10, ey = Math.sin(ang) * 10;
+      c.moveTo(0, 0); c.lineTo(ex, ey);
+      c.moveTo(ex * .55, ey * .55);
+      c.lineTo(ex * .55 + Math.cos(ang + .7) * 3.6, ey * .55 + Math.sin(ang + .7) * 3.6);
+      c.moveTo(ex * .55, ey * .55);
+      c.lineTo(ex * .55 + Math.cos(ang - .7) * 3.6, ey * .55 + Math.sin(ang - .7) * 3.6);
+    }
+    c.stroke();
+  })();
+  let W, H, flakes = [], snowOn = true, lastSnow = 0;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
   function resize() {
     W = cv.width = innerWidth; H = cv.height = innerHeight;
-    flakes = Array.from({length: 26}, () => ({
-      x: Math.random()*W, y: Math.random()*H, r: .8 + Math.random()*2,
-      s: .15 + Math.random()*.35, drift: Math.random()*Math.PI*2
+    flakes = Array.from({length: 18}, () => ({
+      x: Math.random()*W, y: Math.random()*H, r: 5 + Math.random()*7,
+      s: .3 + Math.random()*.7, drift: Math.random()*Math.PI*2
     }));
   }
-  addEventListener('resize', resize); resize();
+  let resizeTimer = null;
+  addEventListener('resize', () => {
+    clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 120);
+  }); resize();
   document.addEventListener('visibilitychange', () => { snowOn = !document.hidden; });
   (function tick(t) {
-    if (snowOn) {
-      ctx.clearRect(0, 0, W, H); ctx.fillStyle = 'rgba(255,255,255,.7)';
-      for (const f of flakes) {
-        f.y += f.s; f.x += Math.sin(t/1600 + f.drift) * .22;
-        if (f.y > H + 6) { f.y = -6; f.x = Math.random()*W; }
-        // настоящая шестилучевая снежинка
-        ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.drift + t/4000);
-        ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = .8;
-        ctx.beginPath();
-        for (let a = 0; a < 6; a++) {
-          const ang = a * Math.PI / 3, ex = Math.cos(ang) * f.r * 2.2, ey = Math.sin(ang) * f.r * 2.2;
-          ctx.moveTo(0, 0); ctx.lineTo(ex, ey);
-          ctx.moveTo(ex * .55, ey * .55);
-          ctx.lineTo(ex * .55 + Math.cos(ang + .7) * f.r * .8, ey * .55 + Math.sin(ang + .7) * f.r * .8);
-          ctx.moveTo(ex * .55, ey * .55);
-          ctx.lineTo(ex * .55 + Math.cos(ang - .7) * f.r * .8, ey * .55 + Math.sin(ang - .7) * f.r * .8);
-        }
-        ctx.stroke(); ctx.restore();
-      }
-    }
     requestAnimationFrame(tick);
+    if (!snowOn || reducedMotion || t - lastSnow < 33) return;
+    const dt = Math.min(3, (t - lastSnow) / 16.7); lastSnow = t;
+    ctx.clearRect(0, 0, W, H);
+    for (const f of flakes) {
+      f.y += f.s * dt; f.x += Math.sin(t/1600 + f.drift) * .22 * dt;
+      if (f.y > H + 12) { f.y = -12; f.x = Math.random()*W; }
+      ctx.drawImage(sprite, f.x - f.r, f.y - f.r, f.r * 2, f.r * 2);
+    }
   })(0);
 
   const $ = (id) => document.getElementById(id);
@@ -147,7 +164,7 @@
 
   function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = cls || ''; }
   function show(screen) {
-    for (const id of ['screen-welcome', 'screen-waiting', 'screen-main', 'screen-settings']) {
+    for (const id of ['screen-loading', 'screen-welcome', 'screen-waiting', 'screen-main', 'screen-settings']) {
       const el = $(id);
       const wasHidden = el.hidden;
       el.hidden = id !== screen;
@@ -176,7 +193,7 @@
     $('stats').hidden = !on;
     if (on) $('conn-time').textContent = fmtElapsed(Date.now() - connectedAt);
   }
-  setInterval(renderStats, 1000);
+  setInterval(() => { if (connectedTag) renderStats(); }, 1000);
 
   function fmtDate(iso) {
     if (!iso) return '—';
@@ -211,26 +228,42 @@
     box.querySelector('.sub-name').textContent = name;
   }
 
+  let renderedTags = '';
   function render() {
     renderSubInfo();
-    const box = $('servers'); box.innerHTML = '';
-    let idx = 0;
-    for (const s of servers) {
-      const div = document.createElement('div');
-      div.style.animationDelay = Math.min(idx++ * 45, 450) + 'ms';
-      div.className = 'server' + (s.tag === selected ? ' selected' : '') + (s.tag === connectedTag ? ' live' : '');
-      div.innerHTML = '<span class="name"><span class="dot"></span></span><span class="proto"></span>';
-      div.querySelector('.name').append(document.createTextNode(s.tag));
-      const ping = pings[s.tag];
-      div.querySelector('.proto').textContent =
-        pinging && ping === undefined ? '…' :
+    const box = $('servers');
+    const tagsKey = servers.map(s => s.tag).join('|');
+    if (tagsKey !== renderedTags) {
+      // Полная перестройка только при смене списка; каскад анимации —
+      // один раз, а не при каждом клике/статусе.
+      renderedTags = tagsKey;
+      box.innerHTML = '';
+      let idx = 0;
+      for (const s of servers) {
+        const div = document.createElement('div');
+        div.style.animationDelay = Math.min(idx++ * 45, 450) + 'ms';
+        div.className = 'server';
+        div.dataset.tag = s.tag;
+        div.innerHTML = '<span class="name"><span class="dot"></span></span><span class="proto"></span>';
+        div.querySelector('.name').append(document.createTextNode(s.tag));
+        div.onclick = async () => {
+          selected = s.tag; render();
+          if (connectedTag && connectedTag !== s.tag && !busy) await doConnect();
+        };
+        box.appendChild(div);
+      }
+    }
+    for (const div of box.children) {
+      const tag = div.dataset.tag;
+      const s = servers.find(x => x.tag === tag) || {};
+      div.classList.toggle('selected', tag === selected);
+      div.classList.toggle('live', tag === connectedTag);
+      const ping = pings[tag];
+      const proto = pinging && ping === undefined ? '…' :
         ping != null ? ping + ' мс' :
         ping === null ? 'нет ответа' : s.type;
-      div.onclick = async () => {
-        selected = s.tag; render();
-        if (connectedTag && connectedTag !== s.tag && !busy) await doConnect();
-      };
-      box.appendChild(div);
+      const el = div.querySelector('.proto');
+      if (el.textContent !== proto) el.textContent = proto;
     }
     const btn = $('connect');
     btn.disabled = busy || !selected;
@@ -363,6 +396,11 @@
   if (window.drebol && window.drebol.onAuth) {
     window.drebol.onAuth((s) => {
       if (s.authError) { show('screen-welcome'); setStatus(s.authError, 'err'); return; }
+      if (s.sessionRevoked || !s.account) {
+        account = null; servers = []; selected = null;
+        show('screen-welcome'); setStatus('Сессия завершена — войди заново', 'err');
+        return;
+      }
       account = s.account; servers = s.servers || servers;
       connectedTag = s.connectedTag; connectedAt = s.connectedAt;
       if (account) enterMain();
@@ -441,8 +479,9 @@
   };
   if (window.drebol && window.drebol.onTraffic) {
     window.drebol.onTraffic((t) => {
-      $('speed-down').textContent = fmtSpeed(t.down);
-      $('speed-up').textContent = fmtSpeed(t.up);
+      const d = fmtSpeed(t.down), u = fmtSpeed(t.up);
+      if ($('speed-down').textContent !== d) $('speed-down').textContent = d;
+      if ($('speed-up').textContent !== u) $('speed-up').textContent = u;
     });
   }
   if (window.drebol && window.drebol.onUpdateAvailable) {
@@ -455,14 +494,19 @@
       setStatus('Ошибка: мост приложения не загрузился. Перезапусти Drebol VPN.', 'err');
       return;
     }
+    loadSettings();
     try {
       const s = await window.drebol.authState();
       account = s.account; servers = s.servers || []; connectedTag = s.connectedTag; connectedAt = s.connectedAt;
       if (account) { enterMain(); return; }
+      if (s.loading || s.hasSession) {
+        // Сессия сохранена — ждём фон, меню входа не показываем.
+        show('screen-loading'); setStatus('Вхожу в аккаунт…');
+        return;
+      }
     } catch {}
     show('screen-welcome');
     setStatus('Войди, чтобы подгрузить подписку');
-    loadSettings();
   })();
 </script>
 </body>
