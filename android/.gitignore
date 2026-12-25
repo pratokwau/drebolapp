@@ -1,0 +1,4 @@
+build/
+libs/
+keystore/
+app/src/main/jniLibs/

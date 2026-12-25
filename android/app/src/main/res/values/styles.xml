@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Drebol" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#1a1a1a</item>
+        <item name="android:statusBarColor">#1a1a1a</item>
+        <item name="android:navigationBarColor">#1a1a1a</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>
