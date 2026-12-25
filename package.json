@@ -60,6 +60,14 @@
     "electronLanguages": [
       "en",
       "ru"
+    ],
+    "protocols": [
+      {
+        "name": "Drebol VPN",
+        "schemes": [
+          "drebol"
+        ]
+      }
     ]
   },
   "description": "Drebol VPN — клиент для macOS",
@@ -76,5 +84,5 @@
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.3.2"
+  "version": "0.3.3"
 }

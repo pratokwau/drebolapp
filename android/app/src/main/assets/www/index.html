@@ -477,7 +477,7 @@
   };
 
   if (window.drebol && window.drebol.onStatus) {
-    window.drebol.onStatus((s) => { connectedTag = s.connectedTag; connectedAt = s.connectedAt; render(); });
+    window.drebol.onStatus((s) => { connectedTag = s.connectedTag; connectedAt = s.connectedAt; if (!connectedTag) resetTotals(); render(); });
   }
   if (window.drebol && window.drebol.onAuth) {
     window.drebol.onAuth((s) => {

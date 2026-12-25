@@ -35,7 +35,7 @@ xray — официальный Xray-android-arm64-v8a (v26.12.22), бинарь
 `jniLibs/arm64-v8a/libxray.so` и запускается из nativeLibraryDir.
 Rule-set geosite-category-ru/geoip-ru (.srs) в assets/rules.
 
-Сборка APK: `./build.sh` → `build/Drebol-VPN-Android-0.2.0.apk`.
+Сборка APK: `./build.sh` → `build/Drebol-VPN-Android-0.2.2.apk`.
 Ключ подписи свой, генерируется в `keystore/` при первой сборке и в git
 не попадает — обновления поверх старого встанут только с тем же ключом,
 keystore не терять.

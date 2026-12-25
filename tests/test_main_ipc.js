@@ -6,11 +6,14 @@ const assert = require('assert');
 const Module = require('module');
 
 const handlers = new Map();
+const appHandlers = new Map();
+const protocolClients = [];
 const electronMock = {
   app: {
     requestSingleInstanceLock: () => false,
     quit: () => {},
-    on: () => {},
+    on: (event, fn) => { appHandlers.set(event, fn); },
+    setAsDefaultProtocolClient: (scheme) => { protocolClients.push(scheme); return true; },
     whenReady: () => new Promise(() => {}),
     getPath: () => require('os').tmpdir() + '/drebol-test',
     getVersion: () => '0.2.4',
@@ -50,6 +53,14 @@ const expected = [
   'update:check', 'update:download',
 ];
 for (const ch of expected) assert.ok(handlers.has(ch), 'нет канала ' + ch);
+
+// 0.3.3: возврат из браузера после входа — протокол drebol и open-url.
+assert.deepStrictEqual(protocolClients, ['drebol']);
+assert.strictEqual(typeof appHandlers.get('open-url'), 'function');
+let prevented = false;
+appHandlers.get('open-url')({ preventDefault: () => { prevented = true; } },
+  'drebol://auth/done');
+assert.ok(prevented);
 
 (async () => {
   const state = await handlers.get('vpn:state')({});

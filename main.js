@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.3.2
+// Drebol VPN for macOS — 0.3.3
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -625,7 +625,7 @@ async function startCore(tag) {
 const CAB = 'https://cab.drebol.tech';
 let accessToken = null;   // только в памяти
 let account = null;       // {user, subscription}
-let authPoll = null;      // {pollId, timer}
+let authPoll = null;      // {pollId, timer, started, busy}
 
 const sessionFile = () => path.join(userDir(), 'session.bin');
 
@@ -828,33 +828,47 @@ onIpc('auth:state', async () => {
   return { account: null, servers: [], connectedTag, connectedAt, hasSession: true, loading: true };
 });
 
+// Один тик опроса входа. Вызывается по таймеру каждые 2 секунды и сразу
+// вне очереди, когда браузер вернул пользователя в приложение через
+// drebol://auth/done (open-url) — тогда вход завершается мгновенно,
+// а таймер остаётся запасным путём, если возврат не сработал.
+async function authPollTick() {
+  const poll = authPoll;
+  if (!poll || poll.busy) return;
+  poll.busy = true;
+  try {
+    if (Date.now() - poll.started > 10 * 60 * 1000) {
+      if (authPoll === poll) { clearInterval(poll.timer); authPoll = null; }
+      sendAuth({ authError: 'Время входа истекло, попробуй ещё раз' });
+      return;
+    }
+    const p = await cabRequest('POST', '/api/cabinet/auth/desktop/poll',
+                               { poll_id: poll.pollId });
+    if (authPoll !== poll) return;  // вход отменили/перезапустили
+    if (p.data?.status === 'done') {
+      clearInterval(poll.timer); authPoll = null;
+      await finishLogin(p.data);
+    } else if (p.status === 404) {
+      clearInterval(poll.timer); authPoll = null;
+      sendAuth({ authError: 'Сессия входа истекла, попробуй ещё раз' });
+    }
+  } catch { /* сеть моргнула — следующий тик */ }
+  finally { poll.busy = false; }
+}
+
 onIpc('auth:start', async (_e, method) => {
-  const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start', { hwid: hwid() });
+  // platform:'mac' — кабинет после входа вернёт браузер в приложение
+  // через drebol://auth/done, как на Android.
+  const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start',
+                             { hwid: hwid(), platform: 'mac' });
   if (r.status !== 200 || !r.data?.poll_id) {
     throw new Error('Кабинет недоступен, попробуй ещё раз');
   }
   const { poll_id, login_url } = r.data;
   if (authPoll) clearInterval(authPoll.timer);
+  authPoll = { pollId: poll_id, started: Date.now(), busy: false,
+               timer: setInterval(authPollTick, 2000) };
   await shell.openExternal(login_url + '&method=' + encodeURIComponent(method || ''));
-  const started = Date.now();
-  authPoll = { pollId: poll_id, timer: setInterval(async () => {
-    try {
-      if (Date.now() - started > 10 * 60 * 1000) {
-        clearInterval(authPoll.timer); authPoll = null;
-        sendAuth({ authError: 'Время входа истекло, попробуй ещё раз' });
-        return;
-      }
-      const p = await cabRequest('POST', '/api/cabinet/auth/desktop/poll',
-                                 { poll_id });
-      if (p.data?.status === 'done') {
-        clearInterval(authPoll.timer); authPoll = null;
-        await finishLogin(p.data);
-      } else if (p.status === 404) {
-        clearInterval(authPoll.timer); authPoll = null;
-        sendAuth({ authError: 'Сессия входа истекла, попробуй ещё раз' });
-      }
-    } catch { /* сеть моргнула — следующий тик */ }
-  }, 2000) };
   return { waiting: true };
 });
 
@@ -1076,9 +1090,27 @@ function showWindow() {
 }
 
 if (app) {
+  // Возврат из браузера после входа: кабинет редиректит на
+  // drebol://auth/done, macOS отдаёт ссылку сюда (протокол заявлен в
+  // Info.plist CFBundleURLTypes и регистрируется здесь). Показываем
+  // окно и сразу забираем сессию, не дожидаясь 2-секундного тика.
+  try { app.setAsDefaultProtocolClient('drebol'); } catch {}
+  let pendingAuthReturn = false;
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (!String(url || '').startsWith('drebol://')) return;
+    if (win && !win.isDestroyed()) showWindow();
+    else pendingAuthReturn = true;  // холодный старт: окно ещё не создано
+    authPollTick();
+  });
   if (!app.requestSingleInstanceLock()) app.quit();
   else {
-    app.on('second-instance', () => showWindow());
+    app.on('second-instance', (_e, argv) => {
+      showWindow();
+      if ((argv || []).some((a) => String(a).startsWith('drebol://'))) {
+        authPollTick();
+      }
+    });
     // Клик по иконке в Dock возвращает спрятанное окно.
     app.on('activate', () => showWindow());
     app.whenReady().then(async () => {
@@ -1101,6 +1133,7 @@ if (app) {
         ]));
       }
       createWindow();
+      if (pendingAuthReturn) { pendingAuthReturn = false; showWindow(); }
       // Сразу при запуске автообновляем подписку сохранённой сессии,
       // не дожидаясь запроса интерфейса.
       if (readRefresh()) refreshAccountInBackground();

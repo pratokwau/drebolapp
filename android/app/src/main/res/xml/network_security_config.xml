@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext (http) разрешён ТОЛЬКО до loopback: clash_api sing-box
+  слушает http://127.0.0.1:2414 (/traffic, /connections — скорость и
+  суммарный трафик в плашке). Без этого исключения Android (targetSdk 35,
+  usesCleartextTraffic=false) молча режет HttpURLConnection до 127.0.0.1
+  с CleartextNotPermitted, и цифры в плашке навсегда нулевые.
+  Везде остальном cleartext запрещён, как и раньше.
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

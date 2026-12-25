@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.2.1";
+    static final String VERSION = "0.2.2";
     static final String CAB = "https://cab.drebol.tech";
     static final int XRAY_PORT = 2413;
     static final int CLASH_PORT = 2414;
@@ -71,7 +71,15 @@ final class Core {
     private volatile boolean authPolling;
     private Process xrayProcess;
     private Thread trafficThread;
+    private Thread trafficTotalsThread;
     private volatile boolean trafficOn;
+    // Поколение опроса трафика: stop+start (переподключение, смена сервера)
+    // не должен воскрешать старые потоки — interrupt не разблокирует
+    // readLine сокета, а trafficOn снова true. Старые потоки видят чужое
+    // поколение и умирают, не затирая totals своим старым baseline.
+    private volatile int trafficGeneration;
+    private volatile HttpURLConnection trafficConn;
+    private volatile long lastStreamTrafficAt;
     private Double subUpdateIntervalHours;
     private Thread subUpdateThread;
     private volatile long lastSubRefreshAt;
@@ -1130,12 +1138,17 @@ final class Core {
     // ---------- скорость из clash_api ----------
     // Суммарный трафик сессии: clash_api /connections отдаёт
     // downloadTotal/uploadTotal ядра; считаем дельту от подключения.
+    // ВАЖНО: http до 127.0.0.1 разрешён только через
+    // res/xml/network_security_config.xml (loopback-исключение);
+    // без него Android режет cleartext и плашка навсегда нулевая.
     private long[] fetchClashTotals() {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(
+            c = (HttpURLConnection) new URL(
                     "http://127.0.0.1:" + CLASH_PORT + "/connections").openConnection();
             c.setConnectTimeout(3000);
             c.setReadTimeout(3000);
+            if (c.getResponseCode() != 200) return null;
             StringBuilder sb = new StringBuilder();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(
                     c.getInputStream(), StandardCharsets.UTF_8))) {
@@ -1143,8 +1156,13 @@ final class Core {
                 while ((n = r.read(buf)) > 0) sb.append(buf, 0, n);
             }
             JSONObject j = new JSONObject(sb.toString());
+            if (!j.has("uploadTotal") && !j.has("downloadTotal")) return null;
             return new long[]{j.optLong("uploadTotal"), j.optLong("downloadTotal")};
-        } catch (Exception e) { return null; }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     static long[] trafficDelta(long[] baseline, long[] current) {
@@ -1154,64 +1172,137 @@ final class Core {
                           Math.max(0, current[1] - b[1])};
     }
 
+    private void emitTraffic(long up, long down) {
+        if (connectedTag == null) return;
+        try {
+            JSONObject out = new JSONObject();
+            out.put("up", up);
+            out.put("down", down);
+            out.put("totalUp", trafficTotalUp);
+            out.put("totalDown", trafficTotalDown);
+            emit("traffic", out);
+        } catch (Exception ignored) {}
+    }
+
     void startTraffic() {
         stopTraffic();
         trafficTotalUp = 0;
         trafficTotalDown = 0;
         trafficOn = true;
-        Thread totals = new Thread(() -> {
+        final int gen = ++trafficGeneration;
+        lastStreamTrafficAt = System.currentTimeMillis();
+        // Сразу честные нули новой сессии, чтобы плашка не показывала
+        // цифры прошлого подключения до первой строки /traffic.
+        emitTraffic(0, 0);
+        trafficTotalsThread = new Thread(() -> {
             long[] baseline = null;
-            while (trafficOn) {
+            long[] offset = {0, 0};   // накопленное до рестарта ядра
+            long[] prev = null;
+            long prevAt = 0;
+            boolean logged = false;
+            while (trafficOn && gen == trafficGeneration) {
                 long[] cur = fetchClashTotals();
-                if (cur != null && connectedTag != null) {
+                if (cur == null && !logged) {
+                    logged = true;
+                    Log.w(TAG, "clash_api /connections недоступен, totals ждут ядро");
+                }
+                if (cur != null && connectedTag != null
+                        && gen == trafficGeneration) {
                     if (baseline == null) baseline = cur;
+                    // Ядро перезапустилось внутри сессии (reload конфига):
+                    // totals пошли назад — фиксируем накопленное в offset
+                    // и перебазируемся, а не висим на нуле до старого baseline.
+                    if (cur[0] < baseline[0] || cur[1] < baseline[1]) {
+                        long[] d = trafficDelta(baseline, prev != null ? prev : cur);
+                        if (d != null) { offset[0] += d[0]; offset[1] += d[1]; }
+                        baseline = cur;
+                        prev = null;
+                    }
                     long[] d = trafficDelta(baseline, cur);
                     if (d != null) {
-                        trafficTotalUp = d[0];
-                        trafficTotalDown = d[1];
+                        trafficTotalUp = offset[0] + d[0];
+                        trafficTotalDown = offset[1] + d[1];
                     }
+                    // Фолбэк: стрим /traffic молчит >2,5 c — скорость честно
+                    // считаем из дельты totals за прошедшее время и сами
+                    // обновляем плашку раз в секунду.
+                    long now = System.currentTimeMillis();
+                    if (prev != null && now - lastStreamTrafficAt > 2500
+                            && now > prevAt) {
+                        long dt = now - prevAt;
+                        long up = Math.max(0, cur[0] - prev[0]) * 1000 / dt;
+                        long down = Math.max(0, cur[1] - prev[1]) * 1000 / dt;
+                        emitTraffic(up, down);
+                    }
+                    prev = cur;
+                    prevAt = now;
                 }
                 try { Thread.sleep(1000); }
                 catch (InterruptedException e) { return; }
             }
-        });
-        totals.setDaemon(true);
-        totals.start();
+        }, "drebol-traffic-totals");
+        trafficTotalsThread.setDaemon(true);
+        trafficTotalsThread.start();
         trafficThread = new Thread(() -> {
-            while (trafficOn) {
+            boolean logged = false;
+            while (trafficOn && gen == trafficGeneration) {
+                HttpURLConnection c = null;
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(
+                    c = (HttpURLConnection) new URL(
                             "http://127.0.0.1:" + CLASH_PORT + "/traffic").openConnection();
+                    trafficConn = c;
                     c.setConnectTimeout(3000);
-                    c.setReadTimeout(0);
+                    // clash шлёт строку раз в секунду; 5 c тишины = стрим
+                    // завис, переподключаемся, а не висим на нулях вечно
+                    // (раньше readTimeout=0 — бесконечное ожидание).
+                    c.setReadTimeout(5000);
+                    if (c.getResponseCode() != 200) {
+                        throw new Exception("clash_api /traffic HTTP "
+                                + c.getResponseCode());
+                    }
                     try (BufferedReader r = new BufferedReader(new InputStreamReader(
                             c.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
-                        while (trafficOn && (line = r.readLine()) != null) {
+                        while (trafficOn && gen == trafficGeneration
+                                && (line = r.readLine()) != null) {
                             try {
                                 JSONObject t = new JSONObject(line);
-                                JSONObject out = new JSONObject();
-                                out.put("up", t.optLong("up"));
-                                out.put("down", t.optLong("down"));
-                                out.put("totalUp", trafficTotalUp);
-                                out.put("totalDown", trafficTotalDown);
-                                if (connectedTag != null) emit("traffic", out);
+                                if (gen == trafficGeneration) {
+                                    lastStreamTrafficAt = System.currentTimeMillis();
+                                    emitTraffic(t.optLong("up"), t.optLong("down"));
+                                }
                             } catch (Exception ignored) {}
                         }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    if (!logged && gen == trafficGeneration) {
+                        logged = true;
+                        Log.w(TAG, "clash_api /traffic недоступен: " + e);
+                    }
+                } finally {
+                    if (trafficConn == c) trafficConn = null;
+                    if (c != null) c.disconnect();
+                }
                 try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
             }
-        });
+        }, "drebol-traffic");
         trafficThread.setDaemon(true);
         trafficThread.start();
     }
 
     void stopTraffic() {
         trafficOn = false;
+        trafficGeneration++;
+        HttpURLConnection c = trafficConn;
+        trafficConn = null;
+        if (c != null) c.disconnect();   // разблокировать readLine стрима
         if (trafficThread != null) {
             trafficThread.interrupt();
             trafficThread = null;
+        }
+        if (trafficTotalsThread != null) {
+            trafficTotalsThread.interrupt();
+            trafficTotalsThread = null;
         }
     }
 
