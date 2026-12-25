@@ -29,17 +29,6 @@
         }
       ]
     },
-    "extraResources": [
-      {
-        "from": "core",
-        "to": "core",
-        "filter": [
-          "sing-box",
-          "xray",
-          "*.srs"
-        ]
-      }
-    ],
     "files": [
       "main.js",
       "preload.js",
@@ -54,7 +43,18 @@
         "dmg"
       ],
       "hardenedRuntime": false,
-      "gatekeeperAssess": false
+      "gatekeeperAssess": false,
+      "extraResources": [
+        {
+          "from": "core",
+          "to": "core",
+          "filter": [
+            "sing-box",
+            "xray",
+            "*.srs"
+          ]
+        }
+      ]
     },
     "productName": "Drebol VPN",
     "electronLanguages": [
@@ -68,9 +68,35 @@
           "drebol"
         ]
       }
-    ]
+    ],
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.png",
+      "signAndEditExecutable": false,
+      "extraResources": [
+        {
+          "from": "windows/core",
+          "to": "core",
+          "filter": [
+            "*.exe",
+            "*.dll",
+            "*.srs"
+          ]
+        },
+        {
+          "from": "build/icon.png",
+          "to": "icon.png"
+        },
+        {
+          "from": "windows/icon.ico",
+          "to": "icon.ico"
+        }
+      ]
+    }
   },
-  "description": "Drebol VPN — клиент для macOS",
+  "description": "Drebol VPN — клиент для macOS и Windows",
   "devDependencies": {
     "electron": "^33.2.1",
     "electron-builder": "^25.1.8"
@@ -82,7 +108,8 @@
   "scripts": {
     "start": "electron .",
     "dist:arm64": "electron-builder --mac dmg --arm64",
-    "dist:x64": "electron-builder --mac dmg --x64"
+    "dist:x64": "electron-builder --mac dmg --x64",
+    "dist:win": "bash windows/build.sh"
   },
   "version": "0.3.3"
 }

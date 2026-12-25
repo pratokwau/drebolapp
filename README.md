@@ -68,3 +68,14 @@ npm run dist:x64     # Intel
 
 Отдельные сборки по архитектурам вдвое легче universal: приложение
 ~270 МБ вместо ~600 МБ, dmg ~119 МБ вместо 217 МБ.
+
+## Windows
+
+Версия 0.1.0: тот же Electron-клиент, ядра sing-box + xray под Windows x64
+в `windows/core/` (в git не лежат), системный прокси Windows через реестр
+HKCU Internet Settings с восстановлением прежних настроек, трей, вход через
+браузер с возвратом по `drebol://auth/done`. Установщик exe (NSIS, per-user,
+без прав администратора) собирается в Linux: electron-builder win-unpacked +
+makensis (`windows/build.sh`, скрипт `windows/installer.nsi`), wine не нужен.
+Подписи Microsoft нет — SmartScreen при первом запуске: «Подробнее» →
+«Выполнить в любом случае».

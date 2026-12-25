@@ -67,8 +67,8 @@
         <button class="toggle" id="set-ruDirect" role="switch"></button>
       </div>
       <div class="setting-row">
-        <div><div class="setting-name">Автозапуск при включении Мака</div>
-        <div class="setting-sub">Drebol VPN сам откроется после входа в macOS</div></div>
+        <div><div class="setting-name">Автозапуск при включении компьютера</div>
+        <div class="setting-sub">Drebol VPN сам откроется после входа в систему</div></div>
         <button class="toggle" id="set-autoLaunch" role="switch"></button>
       </div>
       <div class="setting-row">
@@ -84,7 +84,7 @@
         <button class="btn-white" id="update-check">Проверить обновления</button>
         <button class="btn-white" id="update-download" hidden>Скачать обновление</button>
       </div>
-      <div class="setting-sub" style="margin-top:8px">Скачается dmg под твой Мак и откроется — перетащи приложение в Applications поверх старого.</div>
+      <div class="setting-sub" style="margin-top:8px">Скачается установщик под твою систему и откроется — установи поверх старого.</div>
     </div>
     <button class="link-btn" id="settings-back">◀️ Назад</button>
   </div>
@@ -458,7 +458,8 @@
       el.setAttribute('aria-checked', settings[key] ? 'true' : 'false');
     }
     $('version-line').textContent = 'Версия приложения: ' + settings.version +
-      (settings.arch === 'arm64' ? ' · Apple Silicon' : ' · Intel');
+      (settings.platform === 'windows' ? ' · Windows'
+        : settings.arch === 'arm64' ? ' · Apple Silicon' : ' · Intel');
   }
   async function loadSettings() {
     try { settings = await window.drebol.getSettings(); renderSettings(); } catch {}
@@ -513,7 +514,7 @@
     btn.disabled = true; btn.textContent = 'Скачиваю…';
     try {
       const r = await window.drebol.downloadUpdate();
-      $('update-status').textContent = 'Версия ' + r.version + ' скачана, окно dmg открыто — перетащи приложение в Applications';
+      $('update-status').textContent = 'Версия ' + r.version + ' скачана, установщик открыт — установи поверх старого';
       setStatus('Обновление скачано', 'ok');
     } catch (e) {
       $('update-status').textContent = 'Не удалось скачать: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, '');

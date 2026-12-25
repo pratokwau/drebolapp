@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.3.3
+// Drebol VPN desktop — macOS 0.3.3 / Windows 0.1.0
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -8,7 +8,7 @@
 let electron = null;
 try { electron = require('electron'); } catch {}
 // Вне Electron (юнит-тесты в node) electron — строка-путь, не объект.
-const { app, BrowserWindow, ipcMain, shell, safeStorage, Menu } =
+const { app, BrowserWindow, ipcMain, shell, safeStorage, Menu, Tray, nativeImage } =
   (electron && typeof electron === 'object') ? electron : {};
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
@@ -33,6 +33,10 @@ let connectedAt = null;   // момент подключения (таймер �
 let proxyService = null;  // сетевой сервис, на котором включили прокси
 let isQuitting = false;   // Cmd+Q/выход: крестик окна только прячет в фон
 let lastSubRefreshAt = 0; // когда подписка последний раз успешно обновилась
+let tray = null;
+const IS_WIN = process.platform === 'win32';
+const PLATFORM = IS_WIN ? 'windows' : 'mac';
+const OS_NAME = IS_WIN ? 'Windows' : 'macOS';
 
 const userDir = () => (app ? app.getPath('userData')
   : require('os').tmpdir() + '/drebol-test');
@@ -71,7 +75,7 @@ function setPref(key, value) {
 }
 function hwid() {
   const s = readSettings();
-  if (!s.hwid) { s.hwid = 'drebol-mac-' + crypto.randomBytes(6).toString('hex'); writeSettings(s); }
+  if (!s.hwid) { s.hwid = (IS_WIN ? 'drebol-win-' : 'drebol-mac-') + crypto.randomBytes(6).toString('hex'); writeSettings(s); }
   return s.hwid;
 }
 
@@ -81,6 +85,12 @@ let deviceInfoCache = null;
 function deviceInfo() {
   if (deviceInfoCache) return deviceInfoCache;
   const os = require('os');
+  if (IS_WIN) {
+    const host = os.hostname();
+    deviceInfoCache = { model: 'Windows',
+      name: host ? `Windows · ${host}` : 'Windows', osVersion: os.release() };
+    return deviceInfoCache;
+  }
   let model = readSettings().deviceModel || '';
   if (!model) {
     try {
@@ -107,8 +117,9 @@ function deviceInfo() {
 
 function corePath() {
   const candidates = [
-    path.join(process.resourcesPath || '', 'core', 'sing-box'),
-    path.join(__dirname, 'core', 'sing-box'),
+    path.join(process.resourcesPath || '', 'core', IS_WIN ? 'sing-box.exe' : 'sing-box'),
+    path.join(__dirname, 'core', IS_WIN ? 'sing-box.exe' : 'sing-box'),
+    path.join(__dirname, 'windows', 'core', 'sing-box.exe'),
   ];
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
@@ -117,9 +128,9 @@ function fetchSubscription(url, ua, redirects = 0) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
       headers: {
-        'User-Agent': ua || 'SFA/1.11.0 (Drebol VPN macOS)',
+        'User-Agent': ua || `SFA/1.11.0 (Drebol VPN ${OS_NAME})`,
         'x-hwid': hwid(),
-        'x-device-os': 'macOS',
+        'x-device-os': OS_NAME,
         'x-ver-os': deviceInfo().osVersion,
         'x-device-model': deviceInfo().name,
       },
@@ -179,7 +190,7 @@ async function applySubscription(url) {
   // другом и холодный старт платил два RTT подряд.
   const [r, xr] = await Promise.all([
     fetchSubscription(url),
-    fetchSubscription(url, 'Happ/2.0 (Drebol VPN macOS)').catch(() => null),
+    fetchSubscription(url, `Happ/2.0 (Drebol VPN ${OS_NAME})`).catch(() => null),
   ]);
   config = r.config;
   subUpdateIntervalHours = r.updateIntervalHours;
@@ -286,6 +297,7 @@ function buildRunConfig(cfg, tag, opts = {}) {
     const candidates = [
       path.join(process.resourcesPath || '', 'core', name),
       path.join(__dirname, 'core', name),
+      path.join(__dirname, 'windows', 'core', name),
     ];
     return candidates.find((x) => fs.existsSync(x)) || candidates[0];
   };
@@ -368,7 +380,39 @@ async function activeService() {
   return 'Wi-Fi';
 }
 
+const WIN_PROXY_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+async function regQuery(name) {
+  const r = await run('reg.exe', ['query', WIN_PROXY_KEY, '/v', name]);
+  const m = r.out.match(new RegExp(name + '\\s+REG_\\w+\\s+(.+)'));
+  return m ? m[1].trim() : null;
+}
+async function setWindowsProxy(on) {
+  const st = readSettings();
+  if (on) {
+    if (!st.prevWinProxy) {
+      st.prevWinProxy = {
+        enable: await regQuery('ProxyEnable'),
+        server: await regQuery('ProxyServer'),
+        override: await regQuery('ProxyOverride'),
+      };
+      writeSettings(st);
+    }
+    await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', `127.0.0.1:${PROXY_PORT}`, '/f']);
+    await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', 'localhost;127.*;192.168.*;<local>', '/f']);
+    await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f']);
+    proxyService = 'windows';
+  } else if (proxyService === 'windows') {
+    const prev = st.prevWinProxy || {};
+    if (prev.server) await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', prev.server, '/f']);
+    if (prev.override) await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', prev.override, '/f']);
+    const en = prev.enable && /0x1|1$/.test(prev.enable) ? '1' : '0';
+    await run('reg.exe', ['add', WIN_PROXY_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', en, '/f']);
+    delete st.prevWinProxy; writeSettings(st);
+    proxyService = null;
+  }
+}
 async function setSystemProxy(on) {
+  if (IS_WIN) return setWindowsProxy(on);
   if (process.platform !== 'darwin') return;
   if (on) {
     proxyService = await activeService();
@@ -466,8 +510,9 @@ function stopTraffic() {
 
 function xrayPath() {
   const candidates = [
-    path.join(process.resourcesPath || '', 'core', 'xray'),
-    path.join(__dirname, 'core', 'xray'),
+    path.join(process.resourcesPath || '', 'core', IS_WIN ? 'xray.exe' : 'xray'),
+    path.join(__dirname, 'core', IS_WIN ? 'xray.exe' : 'xray'),
+    path.join(__dirname, 'windows', 'core', 'xray.exe'),
   ];
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
@@ -860,7 +905,7 @@ onIpc('auth:start', async (_e, method) => {
   // platform:'mac' — кабинет после входа вернёт браузер в приложение
   // через drebol://auth/done, как на Android.
   const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start',
-                             { hwid: hwid(), platform: 'mac' });
+                             { hwid: hwid(), platform: PLATFORM });
   if (r.status !== 200 || !r.data?.poll_id) {
     throw new Error('Кабинет недоступен, попробуй ещё раз');
   }
@@ -985,7 +1030,7 @@ function cmpVersion(a, b) {
 }
 function fetchJson(url) {
   return new Promise((resolve, reject) => {
-    https.get(url, { timeout: 15000, headers: { 'User-Agent': 'Drebol VPN macOS' } },
+    https.get(url, { timeout: 15000, headers: { 'User-Agent': `Drebol VPN ${OS_NAME}` } },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume(); return resolve(fetchJson(res.headers.location));
@@ -1003,8 +1048,14 @@ function fetchJson(url) {
 async function checkUpdate() {
   const m = await fetchJson(UPDATE_MANIFEST);
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-  const rel = m[arch] || {};
   const current = appVersion();
+  if (IS_WIN) {
+    const w = m.windows || {};
+    return { current, latest: w.version || null, arch,
+      available: !!w.version && cmpVersion(w.version, current) > 0,
+      url: w.url || null, size: w.size || null, notes: w.notes || '' };
+  }
+  const rel = m[arch] || {};
   return {
     current, latest: m.version || null, arch,
     available: !!m.version && cmpVersion(m.version, current) > 0,
@@ -1013,7 +1064,7 @@ async function checkUpdate() {
 }
 function downloadFile(url, dest) {
   return new Promise((resolve, reject) => {
-    https.get(url, { timeout: 60000, headers: { 'User-Agent': 'Drebol VPN macOS' } },
+    https.get(url, { timeout: 60000, headers: { 'User-Agent': `Drebol VPN ${OS_NAME}` } },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume(); return resolve(downloadFile(res.headers.location, dest));
@@ -1031,19 +1082,19 @@ function downloadFile(url, dest) {
 
 {
   onIpc('settings:get', () => ({
-    ...prefs(), version: appVersion(), arch: process.arch,
+    ...prefs(), version: appVersion(), arch: process.arch, platform: PLATFORM,
   }));
   onIpc('settings:set', async (_e, key, value) => {
     if (!['ruDirect', 'autoLaunch', 'autoUpdateCheck'].includes(key)) {
       throw new Error('Неизвестная настройка');
     }
     const p = setPref(key, !!value);
-    if (key === 'autoLaunch' && process.platform === 'darwin' && app.isPackaged) {
+    if (key === 'autoLaunch' && app.isPackaged) {
       app.setLoginItemSettings({ openAtLogin: !!value });
     }
     // Роутинг поменяли на живом подключении — переподключаемся с новым.
     if (key === 'ruDirect' && connectedTag) await startCore(connectedTag);
-    return { ...p, version: appVersion(), arch: process.arch, connectedTag, connectedAt };
+    return { ...p, version: appVersion(), arch: process.arch, platform: PLATFORM, connectedTag, connectedAt };
   });
   onIpc('update:check', async () => checkUpdate());
   onIpc('update:download', async () => {
@@ -1052,7 +1103,7 @@ function downloadFile(url, dest) {
     const name = path.basename(new URL(u.url).pathname);
     const dest = path.join(app.getPath('downloads'), name);
     await downloadFile(u.url, dest);
-    await shell.openPath(dest);  // откроется окно dmg — перетащить в Applications
+    await shell.openPath(dest);  // Mac: окно dmg; Windows: установщик exe
     return { downloaded: dest, version: u.latest };
   });
 }
@@ -1072,7 +1123,7 @@ function createWindow() {
   // Крестик не закрывает программу, а прячет окно в фон: VPN не рвётся,
   // приложение живёт в Dock. Полный выход — Cmd+Q / меню приложения.
   win.on('close', (e) => {
-    if (!isQuitting && process.platform === 'darwin') {
+    if (!isQuitting) {
       e.preventDefault();
       win.hide();
     }
@@ -1116,6 +1167,23 @@ if (app) {
     app.whenReady().then(async () => {
       // Меню приложения с выходом (Cmd+Q): крестик теперь прячет в фон,
       // поэтому явный выход должен быть на месте.
+      if (IS_WIN && Tray && nativeImage) {
+        try {
+          const iconPath = [path.join(process.resourcesPath || '', 'icon.png'),
+            path.join(__dirname, 'renderer', 'pillow.png')].find((x) => fs.existsSync(x));
+          const img = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+          tray = new Tray(img);
+          tray.setToolTip('Drebol VPN');
+          tray.setContextMenu(Menu.buildFromTemplate([
+            { label: 'Открыть Drebol VPN', click: () => showWindow() },
+            { type: 'separator' },
+            { label: 'Завершить Drebol VPN', click: () => { isQuitting = true; app.quit(); } },
+          ]));
+          tray.on('click', () => showWindow());
+          tray.on('double-click', () => showWindow());
+        } catch {}
+      }
+      if (Menu && IS_WIN) Menu.setApplicationMenu(null);
       if (Menu && process.platform === 'darwin') {
         Menu.setApplicationMenu(Menu.buildFromTemplate([
           { label: 'Drebol VPN', submenu: [
@@ -1138,7 +1206,7 @@ if (app) {
       // не дожидаясь запроса интерфейса.
       if (readRefresh()) refreshAccountInBackground();
       // Автозапуск: синхронизируем login item с настройкой.
-      if (process.platform === 'darwin' && app.isPackaged) {
+      if (app.isPackaged) {
         try { app.setLoginItemSettings({ openAtLogin: prefs().autoLaunch }); } catch {}
       }
       // Автопроверка обновлений при запуске (если включена в настройках).
@@ -1156,8 +1224,8 @@ if (app) {
     });
   }
   app.on('window-all-closed', async () => {
-    // macOS: окно спрятано крестиком — приложение и VPN живут в фоне.
-    if (process.platform === 'darwin' && !isQuitting) return;
+    // Окно спрятано крестиком — приложение и VPN живут в фоне/трее.
+    if (!isQuitting) return;
     await stopCore(); app.quit();
   });
   let quitting = false;
