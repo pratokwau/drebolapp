@@ -16,6 +16,13 @@ contextBridge.exposeInMainWorld('drebol', {
   state: () => ipcRenderer.invoke('vpn:state'),
   savedUrl: () => ipcRenderer.invoke('sub:saved'),
   onStatus: (cb) => ipcRenderer.on('vpn:status', (_e, s) => cb(s)),
+  onTraffic: (cb) => ipcRenderer.on('vpn:traffic', (_e, s) => cb(s)),
+  // settings / updates
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  setSetting: (key, value) => ipcRenderer.invoke('settings:set', key, value),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  onUpdateAvailable: (cb) => ipcRenderer.on('update:available', (_e, s) => cb(s)),
   // external links
   openLink: (name) => ipcRenderer.invoke('link:open', name),
 });

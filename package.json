@@ -4,18 +4,41 @@
     "appId": "tech.drebol.vpn",
     "dmg": {
       "title": "Drebol VPN",
+      "background": "build/background.png",
+      "iconSize": 96,
       "window": {
-        "height": 380,
-        "width": 540
-      }
+        "width": 660,
+        "height": 400
+      },
+      "contents": [
+        {
+          "x": 165,
+          "y": 190,
+          "type": "file"
+        },
+        {
+          "x": 495,
+          "y": 190,
+          "type": "link",
+          "path": "/Applications"
+        },
+        {
+          "x": 330,
+          "y": 300,
+          "type": "file",
+          "path": "build/Устранение ошибок.txt"
+        }
+      ]
     },
     "extraResources": [
       {
-        "filter": [
-          "sing-box"
-        ],
         "from": "core",
-        "to": "core"
+        "to": "core",
+        "filter": [
+          "sing-box",
+          "xray",
+          "*.srs"
+        ]
       }
     ],
     "files": [
@@ -52,5 +75,5 @@
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.2.2"
+  "version": "0.2.3"
 }

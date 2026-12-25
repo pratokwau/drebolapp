@@ -10,10 +10,15 @@ img { display: inline-block; }
   }
   #snow { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
   .wrap { position: relative; z-index: 2; padding: 28px 24px; display: flex; flex-direction: column; height: 100vh; max-width: 560px; margin: 0 auto; width: 100%; }
-  .logo { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 18px; }
-  .logo img { width: 96px; height: auto; filter: drop-shadow(0 10px 24px rgba(0,0,0,.55)); }
-  .logo h1 { font-size: 22px; font-weight: 800; letter-spacing: .02em; }
-  .logo p { font-size: 12px; color: #9a9a9a; }
+  .logo { position: relative; height: 142px; margin-bottom: 14px; flex: none;
+    transition: height .38s cubic-bezier(.22,1,.36,1); will-change: height; }
+  .logo img { position: absolute; left: 50%; top: 0; width: 96px; height: auto;
+    transform: translateX(-50%); transform-origin: 50% 0;
+    filter: drop-shadow(0 10px 24px rgba(0,0,0,.55));
+    transition: transform .38s cubic-bezier(.22,1,.36,1); will-change: transform; }
+  .logo h1 { position: absolute; left: 0; right: 0; top: 104px; text-align: center;
+    font-size: 22px; font-weight: 800; letter-spacing: .02em;
+    transition: transform .38s cubic-bezier(.22,1,.36,1); will-change: transform; }
   .card { background: #262626; border: 1px solid #404040; border-radius: 16px; padding: 14px; margin-bottom: 14px; }
   .card label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #9a9a9a; display: block; margin-bottom: 8px; }
   .row { display: flex; gap: 8px; }
@@ -85,11 +90,39 @@ img { display: inline-block; }
 .sub-actions button:hover { border-color: #8a8a8a; }
 .sub-actions button:disabled { opacity: .5; cursor: default; }
 .sub-actions button.spin { animation: spin .8s linear infinite; }
-/* Компактная шапка: логотип уменьшается при прокрутке списка */
-.logo, .logo img, .logo h1, .logo p { transition: all .28s ease; }
-body.compact .logo { flex-direction: row; justify-content: center; gap: 10px; margin-bottom: 10px; }
-body.compact .logo img { width: 38px; }
-body.compact .logo h1 { font-size: 17px; }
-body.compact .logo p { display: none; }
-body.compact .wrap { padding-top: 16px; }
-.wrap { transition: padding .28s ease; }
+/* Компактная шапка: только transform + height контейнера, без
+   перестройки flex/display на каждый кадр — анимация плавная. */
+body.compact .logo { height: 46px; margin-bottom: 8px; }
+body.compact .logo img { transform: translateX(calc(-50% - 74px)) scale(.42); }
+body.compact .logo h1 { transform: translate(20px, -96px) scale(.8); }
+
+/* Скорость и время подключения сверху */
+#stats { display: flex; align-items: flex-start; gap: 8px; flex: none;
+  background: #262626; border: 1px solid #404040; border-radius: 16px;
+  padding: 10px 14px; margin-bottom: 14px; }
+#stats[hidden] { display: none !important; }
+.stat { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.stat.center { text-align: center; align-items: center; }
+.stat.right { text-align: right; align-items: flex-end; }
+.stat-label { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: #9a9a9a; }
+.stat span:last-child { font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#conn-time { font-size: 17px; }
+
+/* Настройки ⚙️ слева сверху */
+#settings-btn { position: fixed; left: 14px; top: 14px; z-index: 5;
+  width: 38px; height: 38px; font-size: 17px; line-height: 1;
+  background: #262626; border: 1px solid #404040; border-radius: 12px; }
+#settings-btn:hover { border-color: #8a8a8a; }
+.settings-card { padding: 6px 14px; }
+.setting-row { display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; padding: 12px 0; border-bottom: 1px solid #333; }
+.setting-row:last-child { border-bottom: none; }
+.setting-name { font-size: 14px; font-weight: 700; }
+.setting-sub { font-size: 12px; color: #9a9a9a; line-height: 1.4; margin-top: 2px; }
+.toggle { flex: none; width: 48px; height: 28px; border-radius: 999px;
+  background: #404040; position: relative; transition: background .2s ease; }
+.toggle::after { content: ''; position: absolute; left: 3px; top: 3px;
+  width: 22px; height: 22px; border-radius: 50%; background: #fff;
+  transition: transform .2s ease; }
+.toggle.on { background: #4ade80; }
+.toggle.on::after { transform: translateX(20px); }

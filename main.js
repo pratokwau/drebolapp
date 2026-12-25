@@ -1,20 +1,26 @@
-// Drebol VPN for macOS — 0.2.2
+// Drebol VPN for macOS — 0.2.3
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
 // Подключение прототипа — системный прокси macOS на mixed-inbound sing-box
 // (127.0.0.1:2412). TUN/NetworkExtension — следующий шаг, ему нужны
 // подпись Apple Developer и entitlement.
-const { app, BrowserWindow, ipcMain, shell, safeStorage } = require('electron');
+let electron = null;
+try { electron = require('electron'); } catch {}
+// Вне Electron (юнит-тесты в node) electron — строка-путь, не объект.
+const { app, BrowserWindow, ipcMain, shell, safeStorage } =
+  (electron && typeof electron === 'object') ? electron : {};
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
 
 const PROXY_PORT = 2412;
 const XRAY_PORT = 2413;
+const CLASH_PORT = 2414;  // clash_api sing-box: живая скорость трафика
 let win = null;
 let core = null;          // процесс sing-box
 let xrayCore = null;      // процесс xray (только CDN-варианты -2)
@@ -23,9 +29,12 @@ let routingInfo = null;   // {directSuffixes, blockSuffixes} из xray-шабл�
 let config = null;        // sing-box JSON из подписки
 let servers = [];         // [{tag, type}]
 let connectedTag = null;
+let connectedAt = null;   // момент подключения (таймер в интерфейсе)
 let proxyService = null;  // сетевой сервис, на котором включили прокси
 
-const userDir = () => app.getPath('userData');
+const userDir = () => (app ? app.getPath('userData')
+  : require('os').tmpdir() + '/drebol-test');
+const onIpc = (channel, fn) => { if (ipcMain) onIpc(channel, fn); };
 const settingsFile = () => path.join(userDir(), 'settings.json');
 
 function readSettings() {
@@ -35,6 +44,22 @@ function readSettings() {
 function writeSettings(s) {
   fs.mkdirSync(userDir(), { recursive: true });
   fs.writeFileSync(settingsFile(), JSON.stringify(s, null, 2));
+}
+// Настройки пользователя (settings.json рядом с hwid):
+// ruDirect — российские сайты напрямую (по умолчанию вкл),
+// autoLaunch — автозапуск при входе в macOS,
+// autoUpdateCheck — автопроверка обновлений приложения (по умолчанию вкл).
+function prefs() {
+  const s = readSettings();
+  return {
+    ruDirect: s.ruDirect !== false,
+    autoLaunch: s.autoLaunch === true,
+    autoUpdateCheck: s.autoUpdateCheck !== false,
+  };
+}
+function setPref(key, value) {
+  const s = readSettings(); s[key] = value; writeSettings(s);
+  return prefs();
 }
 function hwid() {
   const s = readSettings();
@@ -196,7 +221,8 @@ function mergeServers(singServers) {
     order(a.tag) - order(b.tag) || num(a.tag) - num(b.tag));
 }
 
-function buildRunConfig(cfg, tag) {
+function buildRunConfig(cfg, tag, opts = {}) {
+  const ruDirect = opts.ruDirect !== false;
   const c = JSON.parse(JSON.stringify(cfg));
   // Прототип без root: TUN убираем, остаётся mixed-inbound для системного прокси.
   c.inbounds = (c.inbounds || []).filter((i) => i.type !== 'tun');
@@ -257,12 +283,15 @@ function buildRunConfig(cfg, tag) {
     { ip_is_private: true, outbound: 'direct' },
     ...(blockSuffixes.length
       ? [{ domain_suffix: blockSuffixes, outbound: 'block' }] : []),
-    { domain_suffix: directSuffixes, outbound: 'direct' },
-    { rule_set: ['geosite-category-ru', 'geoip-ru'], outbound: 'direct' },
+    // Тумблер «Российские сайты напрямую»: выкл — всё через VPN.
+    ...(ruDirect ? [
+      { domain_suffix: directSuffixes, outbound: 'direct' },
+      { rule_set: ['geosite-category-ru', 'geoip-ru'], outbound: 'direct' },
+    ] : []),
   ];
   c.route.final = selector ? selector.tag : (isCdn ? 'cdn-xray' : tag);
   // RU-домены резолвим локально, остальные — как в подписке.
-  if (c.dns && Array.isArray(c.dns.rules)) {
+  if (ruDirect && c.dns && Array.isArray(c.dns.rules)) {
     c.dns.rules = [
       { domain_suffix: directSuffixes, server: 'local' },
       { rule_set: 'geosite-category-ru', server: 'local' },
@@ -275,12 +304,14 @@ function buildRunConfig(cfg, tag) {
     c.dns.servers = c.dns.servers.map((s) =>
       s.tag === 'local' ? { tag: 'local', type: 'local' } : s);
   }
-  if (c.experimental) delete c.experimental.clash_api;
+  // clash_api — честный замер скорости: /traffic отдаёт байт/с
+  // загрузки и отдачи ядра раз в секунду. Только localhost.
+  c.experimental = c.experimental || {};
+  c.experimental.clash_api = { external_controller: '127.0.0.1:' + CLASH_PORT };
   // Панель отдаёт cache_file относительным путём (remnawave.db): ядро
   // пытается создать его в текущем каталоге, а бандл приложения read-only
   // — FATAL «open remnawave.db: read-only file system». Кэш — только в
   // userData, абсолютным путём.
-  c.experimental = c.experimental || {};
   c.experimental.cache_file = {
     enabled: true,
     path: path.join(userDir(), 'cache.db'),
@@ -339,8 +370,38 @@ async function setSystemProxy(on) {
 
 function sendStatus() {
   if (win && !win.isDestroyed()) {
-    win.webContents.send('vpn:status', { connectedTag, servers });
+    win.webContents.send('vpn:status', { connectedTag, servers, connectedAt });
   }
+}
+
+// Живая скорость: clash_api /traffic — поток JSON {up, down} байт/с.
+let trafficReq = null;
+function startTraffic() {
+  stopTraffic();
+  const req = http.get(
+    { host: '127.0.0.1', port: CLASH_PORT, path: '/traffic' }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1);
+          try {
+            const t = JSON.parse(line);
+            if (win && !win.isDestroyed() && connectedTag) {
+              win.webContents.send('vpn:traffic',
+                { up: t.up || 0, down: t.down || 0 });
+            }
+          } catch {}
+        }
+      });
+    });
+  req.on('error', () => {});
+  trafficReq = req;
+}
+function stopTraffic() {
+  if (trafficReq) { try { trafficReq.destroy(); } catch {} trafficReq = null; }
 }
 
 function xrayPath() {
@@ -409,6 +470,8 @@ async function startXray(tag) {
 }
 
 async function stopCore() {
+  stopTraffic();
+  connectedAt = null;
   await setSystemProxy(false);
   if (xrayCore) {
     const p = xrayCore; xrayCore = null;
@@ -429,7 +492,7 @@ async function startCore(tag) {
   if (!config) throw new Error('Сначала загрузи подписку');
   await stopCore();
   if (xrayProfiles[tag]) await startXray(tag);
-  const runCfg = buildRunConfig(config, tag);
+  const runCfg = buildRunConfig(config, tag, { ruDirect: prefs().ruDirect });
   const cfgFile = path.join(userDir(), 'sing-box.json');
   fs.mkdirSync(userDir(), { recursive: true });
   fs.writeFileSync(cfgFile, JSON.stringify(runCfg, null, 2), { mode: 0o600 });
@@ -467,12 +530,14 @@ async function startCore(tag) {
     throw new Error('sing-box не стартовал. ' + tail);
   }
   core.once('exit', async () => {
-    if (connectedTag) { connectedTag = null; core = null; await stopCore(); sendStatus(); }
+    if (connectedTag) { connectedTag = null; connectedAt = null; core = null; await stopCore(); sendStatus(); }
   });
   connectedTag = tag;
+  connectedAt = Date.now();
   await setSystemProxy(true);
+  startTraffic();
   sendStatus();
-  return { connectedTag };
+  return { connectedTag, connectedAt };
 }
 
 
@@ -593,7 +658,7 @@ async function loadAccount() {
 function sendAuth(extra) {
   if (win && !win.isDestroyed()) {
     win.webContents.send('auth:changed',
-      { account, servers, connectedTag, ...(extra || {}) });
+      { account, servers, connectedTag, connectedAt, ...(extra || {}) });
   }
 }
 
@@ -605,14 +670,14 @@ async function finishLogin(tokens) {
   return { account, servers };
 }
 
-ipcMain.handle('auth:state', async () => {
+onIpc('auth:state', async () => {
   if (!account) {
     try { await loadAccount(); } catch { /* нет сети — покажем вход */ }
   }
-  return { account, servers, connectedTag };
+  return { account, servers, connectedTag, connectedAt };
 });
 
-ipcMain.handle('auth:start', async (_e, method) => {
+onIpc('auth:start', async (_e, method) => {
   const r = await cabRequest('POST', '/api/cabinet/auth/desktop/start', { hwid: hwid() });
   if (r.status !== 200 || !r.data?.poll_id) {
     throw new Error('Кабинет недоступен, попробуй ещё раз');
@@ -642,12 +707,12 @@ ipcMain.handle('auth:start', async (_e, method) => {
   return { waiting: true };
 });
 
-ipcMain.handle('auth:cancel', async () => {
+onIpc('auth:cancel', async () => {
   if (authPoll) { clearInterval(authPoll.timer); authPoll = null; }
   return { ok: true };
 });
 
-ipcMain.handle('auth:logout', async () => {
+onIpc('auth:logout', async () => {
   await stopCore();
   const refresh = readRefresh();
   try {
@@ -660,7 +725,7 @@ ipcMain.handle('auth:logout', async () => {
   return { ok: true };
 });
 
-ipcMain.handle('link:open', async (_e, name) => {
+onIpc('link:open', async (_e, name) => {
   const links = {
     bot: 'https://t.me/drebolvpn_bot',
     support: 'https://t.me/drebolvpn_supbot',
@@ -671,8 +736,8 @@ ipcMain.handle('link:open', async (_e, name) => {
   return { ok: true };
 });
 
-ipcMain.handle('sub:saved', () => readSettings().subUrl || '');
-ipcMain.handle('sub:load', async (_e, url) => {
+onIpc('sub:saved', () => readSettings().subUrl || '');
+onIpc('sub:load', async (_e, url) => {
   const clean = String(url || '').trim();
   if (!/^https:\/\/(sub|key)\.drbl\.tech\//.test(clean)) {
     throw new Error('Нужна ссылка подписки Drebol: https://sub.drbl.tech/…');
@@ -698,9 +763,9 @@ async function refreshSubscription() {
   if (wasConnected && servers.some((s) => s.tag === wasConnected)) {
     await startCore(wasConnected);
   }
-  return { account, servers, connectedTag };
+  return { account, servers, connectedTag, connectedAt };
 }
-ipcMain.handle('sub:refresh', async () => refreshSubscription());
+onIpc('sub:refresh', async () => refreshSubscription());
 
 // Пинг: время TCP-подключения до хоста:порта сервера из конфига
 // (для Hysteria2/UDP — TCP до 443 того же хоста: меряется задержка
@@ -716,7 +781,7 @@ function tcpPing(host, port) {
     sock.once('error', () => done(null));
   });
 }
-ipcMain.handle('vpn:ping', async () => {
+onIpc('vpn:ping', async () => {
   const results = {};
   await Promise.all(servers.map(async (s) => {
     if (s.tag.includes('Автовыбор')) {
@@ -735,9 +800,96 @@ ipcMain.handle('vpn:ping', async () => {
   return results;
 });
 
-ipcMain.handle('vpn:connect', async (_e, tag) => startCore(tag));
-ipcMain.handle('vpn:disconnect', async () => { await stopCore(); return { connectedTag }; });
-ipcMain.handle('vpn:state', () => ({ connectedTag, servers }));
+onIpc('vpn:connect', async (_e, tag) => startCore(tag));
+onIpc('vpn:disconnect', async () => { await stopCore(); return { connectedTag, connectedAt }; });
+onIpc('vpn:state', () => ({ connectedTag, servers, connectedAt }));
+
+// ---------- настройки и обновление приложения ----------
+const UPDATE_MANIFEST = 'https://app.drebol.tech/version.json';
+function appVersion() {
+  try { return app.getVersion(); }
+  catch { return require('./package.json').version; }
+}
+function cmpVersion(a, b) {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+function fetchJson(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { timeout: 15000, headers: { 'User-Agent': 'Drebol VPN macOS' } },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume(); return resolve(fetchJson(res.headers.location));
+        }
+        let body = ''; res.setEncoding('utf8');
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => {
+          if (res.statusCode !== 200) return reject(new Error('Сервер обновлений ответил ' + res.statusCode));
+          try { resolve(JSON.parse(body)); }
+          catch { reject(new Error('Манифест обновлений битый')); }
+        });
+      }).on('error', reject);
+  });
+}
+async function checkUpdate() {
+  const m = await fetchJson(UPDATE_MANIFEST);
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const rel = m[arch] || {};
+  const current = appVersion();
+  return {
+    current, latest: m.version || null, arch,
+    available: !!m.version && cmpVersion(m.version, current) > 0,
+    url: rel.url || null, size: rel.size || null, notes: m.notes || '',
+  };
+}
+function downloadFile(url, dest) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { timeout: 60000, headers: { 'User-Agent': 'Drebol VPN macOS' } },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume(); return resolve(downloadFile(res.headers.location, dest));
+        }
+        if (res.statusCode !== 200) {
+          res.resume(); return reject(new Error('Скачивание не удалось: ' + res.statusCode));
+        }
+        const out = fs.createWriteStream(dest);
+        res.pipe(out);
+        out.on('finish', () => out.close(() => resolve(dest)));
+        out.on('error', reject);
+      }).on('error', reject);
+  });
+}
+
+{
+  onIpc('settings:get', () => ({
+    ...prefs(), version: appVersion(), arch: process.arch,
+  }));
+  onIpc('settings:set', async (_e, key, value) => {
+    if (!['ruDirect', 'autoLaunch', 'autoUpdateCheck'].includes(key)) {
+      throw new Error('Неизвестная настройка');
+    }
+    const p = setPref(key, !!value);
+    if (key === 'autoLaunch' && process.platform === 'darwin' && app.isPackaged) {
+      app.setLoginItemSettings({ openAtLogin: !!value });
+    }
+    // Роутинг поменяли на живом подключении — переподключаемся с новым.
+    if (key === 'ruDirect' && connectedTag) await startCore(connectedTag);
+    return { ...p, version: appVersion(), arch: process.arch, connectedTag, connectedAt };
+  });
+  onIpc('update:check', async () => checkUpdate());
+  onIpc('update:download', async () => {
+    const u = await checkUpdate();
+    if (!u.available || !u.url) throw new Error('Новой версии нет');
+    const name = path.basename(new URL(u.url).pathname);
+    const dest = path.join(app.getPath('downloads'), name);
+    await downloadFile(u.url, dest);
+    await shell.openPath(dest);  // откроется окно dmg — перетащить в Applications
+    return { downloaded: dest, version: u.latest };
+  });
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -750,16 +902,38 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
-else {
-  app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
-  app.whenReady().then(createWindow);
-}
-app.on('window-all-closed', async () => { await stopCore(); app.quit(); });
-let quitting = false;
-app.on('before-quit', async (e) => {
-  if (!quitting && (core || proxyService)) {
-    e.preventDefault(); quitting = true;
-    await stopCore(); app.quit();
+if (app) {
+  if (!app.requestSingleInstanceLock()) app.quit();
+  else {
+    app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+    app.whenReady().then(async () => {
+      createWindow();
+      // Автозапуск: синхронизируем login item с настройкой.
+      if (process.platform === 'darwin' && app.isPackaged) {
+        try { app.setLoginItemSettings({ openAtLogin: prefs().autoLaunch }); } catch {}
+      }
+      // Автопроверка обновлений при запуске (если включена в настройках).
+      if (prefs().autoUpdateCheck) {
+        try {
+          const u = await checkUpdate();
+          if (u.available && win && !win.isDestroyed()) {
+            win.webContents.send('update:available', u);
+          }
+        } catch { /* нет сети — молча */ }
+      }
+    });
   }
-});
+  app.on('window-all-closed', async () => { await stopCore(); app.quit(); });
+  let quitting = false;
+  app.on('before-quit', async (e) => {
+    if (!quitting && (core || proxyService)) {
+      e.preventDefault(); quitting = true;
+      await stopCore(); app.quit();
+    }
+  });
+}
+
+// Экспорт для юнит-тестов в node (в Electron не используется).
+if (typeof module !== 'undefined') {
+  module.exports = { buildRunConfig, buildXrayConfig, cmpVersion, prefs };
+}

@@ -7,11 +7,18 @@
 </head>
 <body>
 <canvas id="snow"></canvas>
+<button id="settings-btn" title="Настройки">⚙️</button>
 <div class="wrap">
   <div class="logo">
     <img src="pillow.png" alt="Drebol">
     <h1>Drebol VPN</h1>
-    <p>Финляндия · Германия · Франция</p>
+  </div>
+
+  <!-- Скорость и время подключения: только когда VPN подключён -->
+  <div id="stats" hidden>
+    <div class="stat"><span class="stat-label">⬇ Скачивание</span><span id="speed-down">—</span></div>
+    <div class="stat center"><span class="stat-label">Подключение</span><span id="conn-time">00:00:00</span></div>
+    <div class="stat right"><span class="stat-label">⬆ Отдача</span><span id="speed-up">—</span></div>
   </div>
 
   <!-- Экран входа -->
@@ -41,6 +48,38 @@
     <p class="welcome-sub">Заверши вход на открывшейся странице в браузере,<br>приложение подхватит его само</p>
     <div class="spinner"></div>
     <button class="link-btn" id="auth-cancel">Отмена</button>
+  </div>
+
+  <!-- Настройки -->
+  <div id="screen-settings" class="screen" hidden>
+    <h2 class="welcome-title">Настройки</h2>
+    <div class="card settings-card">
+      <div class="setting-row">
+        <div><div class="setting-name">Российские сайты напрямую</div>
+        <div class="setting-sub">Вкл — русские сайты без VPN, выкл — всё через VPN</div></div>
+        <button class="toggle" id="set-ruDirect" role="switch"></button>
+      </div>
+      <div class="setting-row">
+        <div><div class="setting-name">Автозапуск при включении Мака</div>
+        <div class="setting-sub">Drebol VPN сам откроется после входа в macOS</div></div>
+        <button class="toggle" id="set-autoLaunch" role="switch"></button>
+      </div>
+      <div class="setting-row">
+        <div><div class="setting-name">Проверять обновления</div>
+        <div class="setting-sub">При запуске приложения</div></div>
+        <button class="toggle" id="set-autoUpdateCheck" role="switch"></button>
+      </div>
+    </div>
+    <div class="card settings-card">
+      <div class="setting-name" id="version-line">Версия приложения</div>
+      <div class="setting-sub" id="update-status">Обновления проверяются на app.drebol.tech</div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn-white" id="update-check">Проверить обновления</button>
+        <button class="btn-white" id="update-download" hidden>Скачать обновление</button>
+      </div>
+      <div class="setting-sub" style="margin-top:8px">Скачается dmg под твой Мак и откроется — перетащи приложение в Applications поверх старого.</div>
+    </div>
+    <button class="link-btn" id="settings-back">◀️ Назад</button>
   </div>
 
   <!-- Главный экран -->
@@ -92,15 +131,37 @@
   })(0);
 
   const $ = (id) => document.getElementById(id);
-  let servers = [], selected = null, connectedTag = null, busy = false, account = null, pings = {}, pinging = false;
+  let servers = [], selected = null, connectedTag = null, connectedAt = null, busy = false, account = null, pings = {}, pinging = false, settings = null, prevScreen = 'screen-welcome';
 
   function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = cls || ''; }
   function show(screen) {
-    for (const id of ['screen-welcome', 'screen-waiting', 'screen-main']) {
+    for (const id of ['screen-welcome', 'screen-waiting', 'screen-main', 'screen-settings']) {
       $(id).hidden = id !== screen;
     }
     $('logout').hidden = screen !== 'screen-main' || !account;
+    renderStats();
   }
+
+  // Скорость (байт/с из ядра) и таймер подключения.
+  function fmtSpeed(bps) {
+    if (bps == null) return '—';
+    if (bps < 1024) return bps + ' Б/с';
+    if (bps < 1024 * 1024) return (bps / 1024).toFixed(1).replace('.', ',') + ' КБ/с';
+    return (bps / 1024 / 1024).toFixed(2).replace('.', ',') + ' МБ/с';
+  }
+  function fmtElapsed(ms) {
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+    const m = String(Math.floor(sec % 3600 / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    return h + ':' + m + ':' + ss;
+  }
+  function renderStats() {
+    const on = !!connectedTag && connectedAt;
+    $('stats').hidden = !on;
+    if (on) $('conn-time').textContent = fmtElapsed(Date.now() - connectedAt);
+  }
+  setInterval(renderStats, 1000);
 
   function fmtDate(iso) {
     if (!iso) return '—';
@@ -158,6 +219,7 @@
     btn.disabled = busy || !selected;
     btn.textContent = busy ? 'Подключаюсь…' : (connectedTag ? 'Отключить' : 'Подключить');
     btn.className = connectedTag ? 'on' : '';
+    renderStats();
   }
 
   function enterMain() {
@@ -175,7 +237,7 @@
     busy = true; render(); setStatus('Запускаю sing-box…');
     try {
       const r = await window.drebol.connect(selected);
-      connectedTag = r.connectedTag;
+      connectedTag = r.connectedTag; connectedAt = r.connectedAt;
       setStatus('Подключено: ' + connectedTag, 'ok');
     } catch (e) {
       connectedTag = null;
@@ -203,7 +265,7 @@
   $('logout').onclick = async () => {
     busy = true; render();
     await window.drebol.logout();
-    account = null; servers = []; selected = null; connectedTag = null; busy = false;
+    account = null; servers = []; selected = null; connectedTag = null; connectedAt = null; busy = false;
     show('screen-welcome'); setStatus('Ты вышел из аккаунта');
   };
   document.querySelectorAll('[data-link]').forEach((btn) => {
@@ -217,7 +279,7 @@
     try {
       const r = await window.drebol.refreshSubscription();
       account = r.account || account; servers = r.servers || servers;
-      connectedTag = r.connectedTag;
+      connectedTag = r.connectedTag; connectedAt = r.connectedAt;
       if (selected && !servers.some(s => s.tag === selected)) selected = null;
       enterMain(); setStatus('Подписка обновлена', 'ok');
     } catch (e) {
@@ -237,9 +299,18 @@
     }
     pinging = false; btn.disabled = false; render();
   };
-  // Компактная шапка при прокрутке списка стран.
+  // Компактная шапка при прокрутке: rAF-троттлинг + гистерезис,
+  // класс меняется только на границе — анимация не дёргается.
+  let compactTick = false;
   $('servers').addEventListener('scroll', (e) => {
-    document.body.classList.toggle('compact', e.target.scrollTop > 12);
+    if (compactTick) return;
+    compactTick = true;
+    requestAnimationFrame(() => {
+      compactTick = false;
+      const y = e.target.scrollTop;
+      if (y > 24) document.body.classList.add('compact');
+      else if (y < 4) document.body.classList.remove('compact');
+    });
   }, { passive: true });
 
   $('load').onclick = async () => {
@@ -261,22 +332,102 @@
       busy = true; render(); setStatus('Отключаюсь…');
       try { await window.drebol.disconnect(); setStatus('Отключено'); }
       catch (e) { setStatus('Ошибка отключения: ' + (e.message || e), 'err'); }
-      connectedTag = null; busy = false; render();
+      connectedTag = null; connectedAt = null; busy = false; render();
     } else {
       await doConnect();
     }
   };
 
   if (window.drebol && window.drebol.onStatus) {
-    window.drebol.onStatus((s) => { connectedTag = s.connectedTag; render(); });
+    window.drebol.onStatus((s) => { connectedTag = s.connectedTag; connectedAt = s.connectedAt; render(); });
   }
   if (window.drebol && window.drebol.onAuth) {
     window.drebol.onAuth((s) => {
       if (s.authError) { show('screen-welcome'); setStatus(s.authError, 'err'); return; }
       account = s.account; servers = s.servers || servers;
-      connectedTag = s.connectedTag;
+      connectedTag = s.connectedTag; connectedAt = s.connectedAt;
       if (account) enterMain();
     });
+  }
+
+  // Настройки ⚙️ слева сверху.
+  function renderSettings() {
+    if (!settings) return;
+    for (const key of ['ruDirect', 'autoLaunch', 'autoUpdateCheck']) {
+      const el = $('set-' + key);
+      el.classList.toggle('on', !!settings[key]);
+      el.setAttribute('aria-checked', settings[key] ? 'true' : 'false');
+    }
+    $('version-line').textContent = 'Версия приложения: ' + settings.version +
+      (settings.arch === 'arm64' ? ' · Apple Silicon' : ' · Intel');
+  }
+  async function loadSettings() {
+    try { settings = await window.drebol.getSettings(); renderSettings(); } catch {}
+  }
+  $('settings-btn').onclick = async () => {
+    prevScreen = !$('screen-main').hidden ? 'screen-main'
+      : !$('screen-waiting').hidden ? 'screen-waiting' : 'screen-welcome';
+    await loadSettings();
+    show('screen-settings');
+  };
+  $('settings-back').onclick = () => show(prevScreen);
+  for (const key of ['ruDirect', 'autoLaunch', 'autoUpdateCheck']) {
+    $('set-' + key).onclick = async () => {
+      if (!settings) return;
+      const next = !settings[key];
+      settings[key] = next; renderSettings();
+      try {
+        const r = await window.drebol.setSetting(key, next);
+        settings = r; connectedTag = r.connectedTag; connectedAt = r.connectedAt;
+        renderSettings(); render();
+        setStatus(key === 'ruDirect'
+          ? (next ? 'Российские сайты — напрямую' : 'Весь трафик через VPN') : 'Настройка сохранена', 'ok');
+      } catch (e) {
+        settings[key] = !next; renderSettings();
+        setStatus('Не удалось сохранить: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
+      }
+    };
+  }
+  async function doCheckUpdate(manual) {
+    try {
+      const u = await window.drebol.checkUpdate();
+      if (u.available) {
+        $('update-status').textContent = 'Доступна версия ' + u.latest +
+          (u.size ? ' · ' + Math.round(u.size / 1024 / 1024) + ' МБ' : '');
+        $('update-download').hidden = false;
+        $('update-download').textContent = 'Скачать ' + u.latest;
+        if (!manual) setStatus('Доступно обновление Drebol VPN ' + u.latest + ' — открой настройки ⚙️', 'ok');
+      } else {
+        $('update-status').textContent = 'Установлена последняя версия (' + u.current + ')';
+        $('update-download').hidden = true;
+      }
+      return u;
+    } catch (e) {
+      if (manual) $('update-status').textContent = 'Не удалось проверить обновления — нет связи с app.drebol.tech';
+      return null;
+    }
+  }
+  $('update-check').onclick = () => doCheckUpdate(true);
+  $('update-download').onclick = async () => {
+    const btn = $('update-download');
+    btn.disabled = true; btn.textContent = 'Скачиваю…';
+    try {
+      const r = await window.drebol.downloadUpdate();
+      $('update-status').textContent = 'Версия ' + r.version + ' скачана, окно dmg открыто — перетащи приложение в Applications';
+      setStatus('Обновление скачано', 'ok');
+    } catch (e) {
+      $('update-status').textContent = 'Не удалось скачать: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, '');
+    }
+    btn.disabled = false; btn.textContent = 'Скачать обновление';
+  };
+  if (window.drebol && window.drebol.onTraffic) {
+    window.drebol.onTraffic((t) => {
+      $('speed-down').textContent = fmtSpeed(t.down);
+      $('speed-up').textContent = fmtSpeed(t.up);
+    });
+  }
+  if (window.drebol && window.drebol.onUpdateAvailable) {
+    window.drebol.onUpdateAvailable(() => doCheckUpdate(false));
   }
 
   (async () => {
@@ -287,11 +438,12 @@
     }
     try {
       const s = await window.drebol.authState();
-      account = s.account; servers = s.servers || []; connectedTag = s.connectedTag;
+      account = s.account; servers = s.servers || []; connectedTag = s.connectedTag; connectedAt = s.connectedAt;
       if (account) { enterMain(); return; }
     } catch {}
     show('screen-welcome');
     setStatus('Войди, чтобы подгрузить подписку');
+    loadSettings();
   })();
 </script>
 </body>

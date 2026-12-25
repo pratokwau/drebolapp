@@ -3,7 +3,7 @@
 Собственный клиент Drebol VPN, не форк. Интерфейс свой (Electron, серый
 дизайн Drebol), внутри готовое ядро [sing-box](https://github.com/SagerNet/sing-box).
 
-## Что умеет 0.2.2
+## Что умеет 0.2.3
 
 - Первое окно — «Добро пожаловать»: вход через Telegram, Яндекс ID,
   Google или код на почту. Вход открывается в системном браузере на
@@ -29,19 +29,16 @@
 ## Установка
 
 Скачать:
-- Apple Silicon (M1 и новее): https://drebol.tech/downloads/Drebol-VPN-0.2.2-arm64.dmg
-- Intel: https://drebol.tech/downloads/Drebol-VPN-0.2.2-x64.dmg
+- Apple Silicon (M1 и новее): https://drebol.tech/downloads/Drebol-VPN-0.2.3-arm64.dmg
+- Intel: https://drebol.tech/downloads/Drebol-VPN-0.2.3-x64.dmg
 
 Открыть dmg, перетащить «Drebol VPN» в Applications. Подписи Apple
 Developer пока нет (приложение подписано ad-hoc), поэтому первый запуск:
 правый клик по приложению → «Открыть» → «Открыть». Если macOS скажет
 «приложение повреждено» — это карантин Gatekeeper, а не повреждение:
 Системные настройки → Конфиденциальность и безопасность → внизу
-«Всё равно открыть». Если кнопки там нет, одна команда в Терминале:
-
-```bash
-xattr -cr "/Applications/Drebol VPN.app"
-```
+«Всё равно открыть». Команда в Терминале не нужна. В dmg рядом с приложением лежит файл
+«Устранение ошибок.txt» с теми же шагами простым языком.
 
 ## Чего пока нет
 
