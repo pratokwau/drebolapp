@@ -4,26 +4,25 @@
     "appId": "tech.drebol.vpn",
     "dmg": {
       "title": "Drebol VPN",
-      "background": "build/background.png",
       "iconSize": 96,
       "window": {
-        "width": 660,
-        "height": 400
+        "width": 540,
+        "height": 380
       },
       "contents": [
         {
-          "x": 165,
-          "y": 190,
+          "x": 140,
+          "y": 170,
           "type": "file"
         },
         {
-          "x": 495,
-          "y": 190,
+          "x": 400,
+          "y": 170,
           "type": "link",
           "path": "/Applications"
         },
         {
-          "x": 330,
+          "x": 270,
           "y": 300,
           "type": "file",
           "path": "build/Устранение ошибок.txt"
@@ -75,5 +74,5 @@
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64"
   },
-  "version": "0.2.3"
+  "version": "0.2.4"
 }

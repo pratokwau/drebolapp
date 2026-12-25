@@ -3,7 +3,7 @@
 Собственный клиент Drebol VPN, не форк. Интерфейс свой (Electron, серый
 дизайн Drebol), внутри готовое ядро [sing-box](https://github.com/SagerNet/sing-box).
 
-## Что умеет 0.2.3
+## Что умеет 0.2.4
 
 - Первое окно — «Добро пожаловать»: вход через Telegram, Яндекс ID,
   Google или код на почту. Вход открывается в системном браузере на
@@ -29,8 +29,8 @@
 ## Установка
 
 Скачать:
-- Apple Silicon (M1 и новее): https://drebol.tech/downloads/Drebol-VPN-0.2.3-arm64.dmg
-- Intel: https://drebol.tech/downloads/Drebol-VPN-0.2.3-x64.dmg
+- Apple Silicon (M1 и новее): https://drebol.tech/downloads/Drebol-VPN-0.2.4-arm64.dmg
+- Intel: https://drebol.tech/downloads/Drebol-VPN-0.2.4-x64.dmg
 
 Открыть dmg, перетащить «Drebol VPN» в Applications. Подписи Apple
 Developer пока нет (приложение подписано ad-hoc), поэтому первый запуск:
