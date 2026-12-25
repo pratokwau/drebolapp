@@ -93,7 +93,8 @@ img { display: inline-block; }
   @keyframes connectPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(255,255,255,.35); } 50% { box-shadow: 0 0 0 12px rgba(255,255,255,0); } }
   #connect:disabled { opacity: .45; cursor: default; }
   #status { text-align: center; font-size: 13px; color: #9a9a9a; margin-top: 12px; min-height: 18px;
-    transition: color .3s var(--ease); }
+    transition: color .3s var(--ease), opacity .5s ease; }
+#status.fade-out { opacity: 0; }
   #status.err { color: #f87171; }
   #status.ok { color: #4ade80; }
   .hint { text-align: center; font-size: 11px; color: #777; margin-top: 8px; line-height: 1.5; }
@@ -141,7 +142,8 @@ img { display: inline-block; }
 .stat.center { text-align: center; align-items: center; }
 .stat.right { text-align: right; align-items: flex-end; }
 .stat-label { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: #9a9a9a; }
-.stat span:last-child { font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat-value { font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat-total { font-size: 11px; color: #9a9a9a; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #conn-time { font-size: 17px; font-family: 'Unbounded', sans-serif; }
 /* Настройки ⚙️ слева сверху */
 #settings-btn { position: fixed; left: 14px; top: 14px; z-index: 5;

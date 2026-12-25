@@ -35,7 +35,7 @@ function bridgeScript(mode) {
     if (method === 'authState') result = ${mode === 'main'
       ? '{ account, servers, connectedTag: null, connectedAt: null, hasSession: true }'
       : '{ account: null, servers: [], connectedTag: null, connectedAt: null, hasSession: false }'};
-    if (method === 'getSettings') result = { ruDirect: true, autoUpdateCheck: true, version: '0.1.0', arch: 'android' };
+    if (method === 'getSettings') result = { ruDirect: true, autoUpdateCheck: true, version: '0.2.0', arch: 'android' };
     if (method === 'savedUrl') result = '';
     setTimeout(() => window.__cb(id, JSON.stringify({ ok: true, result })), 30);
   }};
@@ -43,7 +43,7 @@ function bridgeScript(mode) {
 }
 
 const b = await chromium.launch({ executablePath: path });
-fs.mkdirSync(base + 'qa-0.1.0', { recursive: true });
+fs.mkdirSync(base + 'qa-0.2.0', { recursive: true });
 for (const mode of ['welcome', 'main']) {
   const p = await b.newPage({ viewport: { width: 390, height: 844 } });
   const errors = [];
@@ -51,13 +51,13 @@ for (const mode of ['welcome', 'main']) {
   await p.addInitScript(bridgeScript(mode));
   await p.goto(url, { waitUntil: 'networkidle' });
   await p.waitForTimeout(1600);
-  await p.screenshot({ path: `${base}qa-0.1.0/shot-${mode}.png` });
+  await p.screenshot({ path: `${base}qa-0.2.0/shot-${mode}.png` });
   const overflow = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
   console.log(mode, 'overflow', overflow, 'errors', errors);
   if (mode === 'main') {
     await p.click('#settings-btn');
     await p.waitForTimeout(900);
-    await p.screenshot({ path: `${base}qa-0.1.0/shot-settings.png` });
+    await p.screenshot({ path: `${base}qa-0.2.0/shot-settings.png` });
   }
   await p.close();
 }

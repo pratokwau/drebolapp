@@ -17,9 +17,9 @@
 
   <!-- Скорость и время подключения: только когда VPN подключён -->
   <div id="stats" hidden>
-    <div class="stat"><span class="stat-label">⬇ Скачивание</span><span id="speed-down">—</span></div>
-    <div class="stat center"><span class="stat-label">Подключение</span><span id="conn-time">00:00:00</span></div>
-    <div class="stat right"><span class="stat-label">⬆ Отдача</span><span id="speed-up">—</span></div>
+    <div class="stat"><span class="stat-label">⬇ Скачивание</span><span class="stat-value" id="speed-down">—</span><span class="stat-total" id="total-down">всего 0 Б</span></div>
+    <div class="stat center"><span class="stat-label">Подключение</span><span class="stat-value" id="conn-time">00:00:00</span><span class="stat-total">за сессию</span></div>
+    <div class="stat right"><span class="stat-label">⬆ Отдача</span><span class="stat-value" id="speed-up">—</span><span class="stat-total" id="total-up">всего 0 Б</span></div>
   </div>
 
   <!-- Загрузка: показывается, пока проверяется сохранённая сессия.
@@ -149,6 +149,12 @@
       openLink: (name) => call('openLink', name),
     };
   })();
+  // Системная кнопка «назад»: из настроек — на главный экран.
+  window.__back = () => {
+    const s = document.getElementById('screen-settings');
+    if (s && !s.hidden) { document.getElementById('settings-btn').click(); return true; }
+    return false;
+  };
 </script>
 <script>
   // Лёгкий снег: спрайт снежинки рисуется один раз, дальше только
@@ -200,7 +206,25 @@
   const $ = (id) => document.getElementById(id);
   let servers = [], selected = null, connectedTag = null, connectedAt = null, busy = false, account = null, pings = {}, pinging = false, settings = null, prevScreen = 'screen-welcome';
 
-  function setStatus(text, cls) { const el = $('status'); el.textContent = text; el.className = cls || ''; }
+  // Статус после действия держится 20 секунд и плавно пропадает.
+  // Новое действие сбрасывает таймер. Постоянные подсказки состояния
+  // (вход, загрузка) передают keep=true и не пропадают сами.
+  let statusTimer = null;
+  function setStatus(text, cls, keep) {
+    const el = $('status');
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+    el.textContent = text;
+    el.className = cls || '';
+    el.classList.remove('fade-out');
+    if (!keep && text) {
+      statusTimer = setTimeout(() => {
+        el.classList.add('fade-out');
+        statusTimer = setTimeout(() => {
+          el.textContent = ''; el.className = ''; statusTimer = null;
+        }, 550);
+      }, 20000);
+    }
+  }
   function show(screen) {
     for (const id of ['screen-loading', 'screen-welcome', 'screen-waiting', 'screen-main', 'screen-settings']) {
       const el = $(id);
@@ -208,7 +232,11 @@
       el.hidden = id !== screen;
       if (id === screen && wasHidden) { el.classList.remove('enter'); void el.offsetWidth; el.classList.add('enter'); }
     }
-    $('logout').hidden = screen !== 'screen-main' || !account;
+    $('logout').hidden = screen !== 'screen-main';
+    // В настройках шестерёнка слева сверху становится кнопкой назад.
+    const gear = $('settings-btn');
+    gear.textContent = screen === 'screen-settings' ? '⬅️' : '⚙️';
+    gear.title = screen === 'screen-settings' ? 'Назад' : 'Настройки';
     renderStats();
   }
 
@@ -217,7 +245,22 @@
     if (bps == null) return '—';
     if (bps < 1024) return bps + ' Б/с';
     if (bps < 1024 * 1024) return (bps / 1024).toFixed(1).replace('.', ',') + ' КБ/с';
-    return (bps / 1024 / 1024).toFixed(2).replace('.', ',') + ' МБ/с';
+    if (bps < 1024 * 1024 * 1024) return (bps / 1024 / 1024).toFixed(2).replace('.', ',') + ' МБ/с';
+    return (bps / 1024 / 1024 / 1024).toFixed(2).replace('.', ',') + ' ГБ/с';
+  }
+  // Суммарный трафик текущей сессии подключения (от ядра).
+  function fmtBytes(n) {
+    if (n == null || isNaN(n)) return '0 Б';
+    if (n < 1024) return Math.round(n) + ' Б';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace('.', ',') + ' КБ';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1).replace('.', ',') + ' МБ';
+    return (n / 1024 / 1024 / 1024).toFixed(2).replace('.', ',') + ' ГБ';
+  }
+  function resetTotals() {
+    $('total-down').textContent = 'всего 0 Б';
+    $('total-up').textContent = 'всего 0 Б';
+    $('speed-down').textContent = '—';
+    $('speed-up').textContent = '—';
   }
   function fmtElapsed(ms) {
     const sec = Math.max(0, Math.floor(ms / 1000));
@@ -314,7 +357,7 @@
   function enterMain() {
     show('screen-main');
     if (connectedTag && servers.some(s => s.tag === connectedTag)) selected = connectedTag;
-    else if (!selected && servers.length) {
+    else if ((!selected || !servers.some(s => s.tag === selected)) && servers.length) {
       selected = (servers.find(s => s.tag.includes('Автовыбор')) || servers[0]).tag;
     }
     render();
@@ -324,6 +367,7 @@
   }
 
   async function doConnect() {
+    resetTotals();
     busy = true; render(); setStatus('Запускаю sing-box…');
     try {
       const r = await window.drebol.connect(selected);
@@ -367,11 +411,15 @@
     btn.disabled = true; btn.classList.add('spin');
     setStatus('Обновляю подписку…');
     try {
+      const wasConnected = connectedTag;
       const r = await window.drebol.refreshSubscription();
       account = r.account || account; servers = r.servers || servers;
       connectedTag = r.connectedTag; connectedAt = r.connectedAt;
       if (selected && !servers.some(s => s.tag === selected)) selected = null;
-      enterMain(); setStatus('Подписка обновлена', 'ok');
+      enterMain();
+      setStatus(wasConnected && !connectedTag
+        ? 'Подписка обновлена, прежний сервер исчез — VPN отключён'
+        : 'Подписка обновлена', wasConnected && !connectedTag ? 'err' : 'ok');
     } catch (e) {
       setStatus('Не удалось обновить: ' + String(e.message || e).replace(/^Error invoking remote method '[^']+': Error: /, ''), 'err');
     }
@@ -422,7 +470,7 @@
       busy = true; render(); setStatus('Отключаюсь…');
       try { await window.drebol.disconnect(); setStatus('Отключено'); }
       catch (e) { setStatus('Ошибка отключения: ' + (e.message || e), 'err'); }
-      connectedTag = null; connectedAt = null; busy = false; render();
+      connectedTag = null; connectedAt = null; busy = false; resetTotals(); render();
     } else {
       await doConnect();
     }
@@ -436,7 +484,7 @@
       if (s.authError) { show('screen-welcome'); setStatus(s.authError, 'err'); return; }
       if (s.sessionRevoked || !s.account) {
         account = null; servers = []; selected = null;
-        show('screen-welcome'); setStatus('Сессия завершена — войди заново', 'err');
+        show('screen-welcome'); setStatus('Сессия завершена — войди заново', 'err', true);
         return;
       }
       account = s.account; servers = s.servers || servers;
@@ -454,12 +502,13 @@
       el.setAttribute('aria-checked', settings[key] ? 'true' : 'false');
     }
     $('version-line').textContent = 'Версия приложения: ' + settings.version +
-      ' · Android';
+      (settings.arch === 'arm64' ? ' · Android' : ' · Android');
   }
   async function loadSettings() {
     try { settings = await window.drebol.getSettings(); renderSettings(); } catch {}
   }
   $('settings-btn').onclick = async () => {
+    if (!$('screen-settings').hidden) { show(prevScreen); return; }
     prevScreen = !$('screen-main').hidden ? 'screen-main'
       : !$('screen-waiting').hidden ? 'screen-waiting' : 'screen-welcome';
     await loadSettings();
@@ -520,6 +569,9 @@
       const d = fmtSpeed(t.down), u = fmtSpeed(t.up);
       if ($('speed-down').textContent !== d) $('speed-down').textContent = d;
       if ($('speed-up').textContent !== u) $('speed-up').textContent = u;
+      const td = 'всего ' + fmtBytes(t.totalDown), tu = 'всего ' + fmtBytes(t.totalUp);
+      if ($('total-down').textContent !== td) $('total-down').textContent = td;
+      if ($('total-up').textContent !== tu) $('total-up').textContent = tu;
     });
   }
   if (window.drebol && window.drebol.onUpdateAvailable) {
@@ -529,7 +581,7 @@
   (async () => {
     if (!window.drebol) {
       show('screen-welcome');
-      setStatus('Ошибка: мост приложения не загрузился. Перезапусти Drebol VPN.', 'err');
+      setStatus('Ошибка: мост приложения не загрузился. Перезапусти Drebol VPN.', 'err', true);
       return;
     }
     loadSettings();
@@ -539,12 +591,12 @@
       if (account) { enterMain(); return; }
       if (s.loading || s.hasSession) {
         // Сессия сохранена — ждём фон, меню входа не показываем.
-        show('screen-loading'); setStatus('Вхожу в аккаунт…');
+        show('screen-loading'); setStatus('Вхожу в аккаунт…', '', true);
         return;
       }
     } catch {}
     show('screen-welcome');
-    setStatus('Войди, чтобы подгрузить подписку');
+    setStatus('Войди, чтобы подгрузить подписку', '', true);
   })();
 </script>
 </body>

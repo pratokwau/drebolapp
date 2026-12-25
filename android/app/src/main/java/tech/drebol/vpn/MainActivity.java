@@ -80,6 +80,23 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // Вернулись из фона — подписку автообновить, VPN не трогаем.
+        if (core != null) core.onForeground();
+    }
+
+    @Override
+    public void onBackPressed() {
+        // «Назад» из настроек — на главный экран; с главного — в фон,
+        // приложение и VPN продолжают жить (как крестик на Mac).
+        if (webView == null) { moveTaskToBack(true); return; }
+        webView.evaluateJavascript("window.__back ? window.__back() : false", value -> {
+            if (!"true".equals(value)) moveTaskToBack(true);
+        });
+    }
+
+    @Override
     protected void onDestroy() {
         if (core != null) core.listener = null;
         if (webView != null) {

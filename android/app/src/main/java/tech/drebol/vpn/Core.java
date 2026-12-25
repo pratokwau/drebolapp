@@ -36,14 +36,14 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Логика Drebol VPN для Android — порт main.js Mac-клиента 0.3.1:
+ * Логика Drebol VPN для Android — порт main.js Mac-клиента 0.3.2:
  * вход через кабинет (desktop/start+poll), бесконечная сессия,
  * подписка SFA+Happ, страны -1/-2/-3, роутинг RU-direct, пинг, скорость.
  * Подключение — настоящий TUN через VpnService + libbox (sing-box),
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.1.0";
+    static final String VERSION = "0.2.0";
     static final String CAB = "https://cab.drebol.tech";
     static final int XRAY_PORT = 2413;
     static final int CLASH_PORT = 2414;
@@ -74,6 +74,9 @@ final class Core {
     private volatile boolean trafficOn;
     private Double subUpdateIntervalHours;
     private Thread subUpdateThread;
+    private volatile long lastSubRefreshAt;
+    private volatile long trafficTotalUp;
+    private volatile long trafficTotalDown;
 
     volatile String connectedTag;
     volatile long connectedAt;
@@ -163,21 +166,51 @@ final class Core {
     }
 
     // ---------- сессия: бесконечная, чистка только при явном отказе ----------
+    void clearSessionState() {
+        accessToken = null;
+        account = null;
+        config = null;
+        servers = new JSONArray();
+        xrayProfiles.clear();
+        directSuffixes = null;
+        blockSuffixes = null;
+        store.clearSession();
+    }
+
+    // Вход слетает только при явном отзыве сессии сервером, подтверждённом
+    // повторным запросом. Один транзиентный 401/403 (моргнула панель, список
+    // устройств, бот) сессию не стирает — как в Mac 0.3.2.
+    static boolean sessionClearDecision(List<Integer> statuses) {
+        if (statuses.size() < 2) return false;
+        for (int st : statuses) if (st != 401 && st != 403) return false;
+        return true;
+    }
+
     boolean refreshSession() {
         String refresh = store.readRefresh();
         if (refresh == null) return false;
-        Resp r;
-        try {
-            JSONObject b = new JSONObject();
-            b.put("refresh_token", refresh);
-            b.put("hwid", store.hwid());
-            r = cab("POST", "/api/cabinet/auth/refresh", b, null);
-        } catch (Exception e) { return false; } // нет сети — сессия на месте
-        if (r.status == 401 || r.status == 403) {
+        List<Integer> statuses = new ArrayList<>();
+        Resp r = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                JSONObject b = new JSONObject();
+                b.put("refresh_token", refresh);
+                b.put("hwid", store.hwid());
+                r = cab("POST", "/api/cabinet/auth/refresh", b, null);
+            } catch (Exception e) { return false; } // нет сети — сессия на месте
+            statuses.add(r.status);
+            if (r.status != 401 && r.status != 403) break;
+            if (attempt == 0) {
+                try { Thread.sleep(1500); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+            }
+        }
+        if (sessionClearDecision(statuses)) {
             sessionRevoked = true;
-            store.clearSession();
+            clearSessionState();
             return false;
         }
+        if (r == null || r.status == 401 || r.status == 403) return false;
         if (r.status != 200 || r.json == null || !r.json.has("access_token")) return false;
         accessToken = r.json.optString("access_token");
         if (r.json.has("refresh_token")) store.saveRefresh(r.json.optString("refresh_token"));
@@ -186,7 +219,7 @@ final class Core {
 
     JSONObject loadAccount() throws Exception {
         if (accessToken == null && !refreshSession()) {
-            if (sessionRevoked) { store.clearSession(); return null; }
+            if (sessionRevoked) { clearSessionState(); return null; }
             JSONObject cache = store.getJsonObject("accountCache");
             if (cache != null && store.readRefresh() != null) {
                 account = cache;
@@ -209,16 +242,20 @@ final class Core {
         if (me.status == 401 || subResp.status == 401) {
             accessToken = null;
             if (refreshSession()) return loadAccount();
-            if (sessionRevoked) { store.clearSession(); return null; }
+            if (sessionRevoked) { clearSessionState(); return null; }
         }
         if (me.status != 200 || me.json == null) {
-            if (sessionRevoked) { store.clearSession(); return null; }
+            if (sessionRevoked) { clearSessionState(); return null; }
             JSONObject cache = store.getJsonObject("accountCache");
             if (cache != null && store.readRefresh() != null) {
                 account = cache;
                 if (servers.length() == 0) {
                     JSONArray sc = store.getJsonArray("serversCache");
                     if (sc != null) servers = sc;
+                }
+                String url = store.getString("subUrl", null);
+                if (url != null && config == null) {
+                    try { applySubscription(url); } catch (Exception ignored) {}
                 }
                 return account;
             }
@@ -267,11 +304,11 @@ final class Core {
         return r;
     }
 
-    private volatile boolean accountRefreshing;
-    void refreshAccountInBackground() {
-        if (accountRefreshing) return;
-        accountRefreshing = true;
-        io.execute(() -> {
+    private volatile Future<?> accountRefreshFuture;
+    Future<?> refreshAccountInBackground() {
+        Future<?> running = accountRefreshFuture;
+        if (running != null && !running.isDone()) return running;
+        Future<?> f = io.submit(() -> {
             try {
                 JSONObject fresh = loadAccount();
                 if (fresh != null) sendAuth(null);
@@ -281,8 +318,20 @@ final class Core {
                     sendAuth(extra);
                 }
             } catch (Exception ignored) {
-            } finally { accountRefreshing = false; }
+            } finally { accountRefreshFuture = null; }
+            return null;
         });
+        accountRefreshFuture = f;
+        return f;
+    }
+
+    // Вернулись в приложение из фона — подписку автообновить, если она
+    // ещё не подгрузилась или давно не обновлялась (как showWindow на Mac).
+    void onForeground() {
+        if (store.readRefresh() != null
+                && (config == null || System.currentTimeMillis() - lastSubRefreshAt > 60000)) {
+            refreshAccountInBackground();
+        }
     }
 
     JSONObject stateJson() throws Exception {
@@ -353,6 +402,7 @@ final class Core {
                     Resp p = cab("POST", "/api/cabinet/auth/desktop/poll", pb, null);
                     if (p.json != null && "done".equals(p.json.optString("status"))) {
                         authPolling = false;
+                        sessionRevoked = false;
                         accessToken = p.json.optString("access_token");
                         store.saveRefresh(p.json.optString("refresh_token"));
                         loadAccount();
@@ -384,11 +434,8 @@ final class Core {
             b.put("refresh_token", refresh);
             cab("POST", "/api/cabinet/auth/logout", b, null);
         } catch (Exception ignored) {}
-        accessToken = null;
-        account = null;
-        config = null;
-        servers = new JSONArray();
-        store.clearSession();
+        clearSessionState();
+        store.remove("subUrl");
         sendAuth(null);
     }
 
@@ -446,6 +493,7 @@ final class Core {
         }
         servers = mergeServers(parseServers(config));
         store.putString("serversCache", servers.toString());
+        lastSubRefreshAt = System.currentTimeMillis();
     }
 
     JSONArray parseServers(JSONObject cfg) throws Exception {
@@ -606,6 +654,7 @@ final class Core {
                 if (wasConnected.equals(servers.getJSONObject(i).optString("tag"))) exists = true;
             }
             if (exists) connect(wasConnected);
+            else disconnectInternal(true);
         }
         return stateJson();
     }
@@ -920,12 +969,33 @@ final class Core {
     }
 
     // ---------- подключение ----------
-    JSONObject connect(String tag) throws Exception {
-        if (config == null) {
-            String url = store.getString("subUrl", null);
-            if (url != null) applySubscription(url);
+    // Конфиг ядер нужен для подключения, а главный экран при старте
+    // показывается из снимка раньше, чем фоновое обновление подписки
+    // дойдёт до applySubscription. Подключение не должно падать с
+    // «сначала загрузи подписку»: дожидаемся автообновления сами.
+    void ensureConfig() throws Exception {
+        if (config != null) return;
+        Future<?> running = accountRefreshFuture;
+        if (running != null) {
+            try { running.get(60, TimeUnit.SECONDS); } catch (Exception ignored) {}
         }
-        if (config == null) throw new Exception("Сначала загрузи подписку");
+        if (config != null) return;
+        if (store.readRefresh() != null) {
+            try { refreshAccountInBackground().get(60, TimeUnit.SECONDS); }
+            catch (Exception ignored) {}
+            if (config != null) return;
+        }
+        String url = store.getString("subUrl", null);
+        if (url != null) {
+            try { applySubscription(url); } catch (Exception ignored) {}
+        }
+        if (config == null) {
+            throw new Exception("Не удалось загрузить подписку — проверь интернет и попробуй ещё раз");
+        }
+    }
+
+    JSONObject connect(String tag) throws Exception {
+        ensureConfig();
         disconnectInternal(false);
         if (xrayProfiles.containsKey(tag)) startXray(tag);
         JSONObject runCfg = buildRunConfig(tag, store.getBool("ruDirect", true));
@@ -1009,9 +1079,55 @@ final class Core {
     }
 
     // ---------- скорость из clash_api ----------
+    // Суммарный трафик сессии: clash_api /connections отдаёт
+    // downloadTotal/uploadTotal ядра; считаем дельту от подключения.
+    private long[] fetchClashTotals() {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + CLASH_PORT + "/connections").openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    c.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[8192]; int n;
+                while ((n = r.read(buf)) > 0) sb.append(buf, 0, n);
+            }
+            JSONObject j = new JSONObject(sb.toString());
+            return new long[]{j.optLong("uploadTotal"), j.optLong("downloadTotal")};
+        } catch (Exception e) { return null; }
+    }
+
+    static long[] trafficDelta(long[] baseline, long[] current) {
+        if (current == null) return null;
+        long[] b = baseline == null ? new long[]{0, 0} : baseline;
+        return new long[]{Math.max(0, current[0] - b[0]),
+                          Math.max(0, current[1] - b[1])};
+    }
+
     void startTraffic() {
         stopTraffic();
+        trafficTotalUp = 0;
+        trafficTotalDown = 0;
         trafficOn = true;
+        Thread totals = new Thread(() -> {
+            long[] baseline = null;
+            while (trafficOn) {
+                long[] cur = fetchClashTotals();
+                if (cur != null && connectedTag != null) {
+                    if (baseline == null) baseline = cur;
+                    long[] d = trafficDelta(baseline, cur);
+                    if (d != null) {
+                        trafficTotalUp = d[0];
+                        trafficTotalDown = d[1];
+                    }
+                }
+                try { Thread.sleep(1000); }
+                catch (InterruptedException e) { return; }
+            }
+        });
+        totals.setDaemon(true);
+        totals.start();
         trafficThread = new Thread(() -> {
             while (trafficOn) {
                 try {
@@ -1028,6 +1144,8 @@ final class Core {
                                 JSONObject out = new JSONObject();
                                 out.put("up", t.optLong("up"));
                                 out.put("down", t.optLong("down"));
+                                out.put("totalUp", trafficTotalUp);
+                                out.put("totalDown", trafficTotalDown);
                                 if (connectedTag != null) emit("traffic", out);
                             } catch (Exception ignored) {}
                         }
