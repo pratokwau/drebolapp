@@ -1,4 +1,4 @@
-// Drebol VPN for macOS — 0.3.1
+// Drebol VPN for macOS — 0.3.2
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -8,7 +8,7 @@
 let electron = null;
 try { electron = require('electron'); } catch {}
 // Вне Electron (юнит-тесты в node) electron — строка-путь, не объект.
-const { app, BrowserWindow, ipcMain, shell, safeStorage } =
+const { app, BrowserWindow, ipcMain, shell, safeStorage, Menu } =
   (electron && typeof electron === 'object') ? electron : {};
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
@@ -31,6 +31,8 @@ let servers = [];         // [{tag, type}]
 let connectedTag = null;
 let connectedAt = null;   // момент подключения (таймер в интерфейсе)
 let proxyService = null;  // сетевой сервис, на котором включили прокси
+let isQuitting = false;   // Cmd+Q/выход: крестик окна только прячет в фон
+let lastSubRefreshAt = 0; // когда подписка последний раз успешно обновилась
 
 const userDir = () => (app ? app.getPath('userData')
   : require('os').tmpdir() + '/drebol-test');
@@ -111,7 +113,7 @@ function corePath() {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-function fetchSubscription(url, ua) {
+function fetchSubscription(url, ua, redirects = 0) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
       headers: {
@@ -125,7 +127,8 @@ function fetchSubscription(url, ua) {
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        return resolve(fetchSubscription(res.headers.location, ua));
+        if (redirects >= 5) { res.resume(); return reject(new Error('Подписка зациклила редиректы')); }
+        return resolve(fetchSubscription(res.headers.location, ua, redirects + 1));
       }
       let body = '';
       res.setEncoding('utf8');
@@ -191,6 +194,7 @@ async function applySubscription(url) {
   // Снимок списка серверов (без ключей конфига): следующий старт сразу
   // покажет главный экран из кэша, сеть догонит в фоне.
   const st = readSettings(); st.serversCache = servers; writeSettings(st);
+  lastSubRefreshAt = Date.now();
   return r;
 }
 
@@ -389,9 +393,49 @@ function sendStatus() {
 }
 
 // Живая скорость: clash_api /traffic — поток JSON {up, down} байт/с.
+// Суммарный трафик сессии: clash_api /connections отдаёт downloadTotal/
+// uploadTotal ядра; считаем дельту от момента подключения.
 let trafficReq = null;
+let trafficTotalsTimer = null;
+let trafficBaseline = null;   // {up, down} totals ядра при подключении
+let sessionTraffic = { up: 0, down: 0 };
+function fetchClashTotals() {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { host: '127.0.0.1', port: CLASH_PORT, path: '/connections' }, (res) => {
+        let body = ''; res.setEncoding('utf8');
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => {
+          try {
+            const j = JSON.parse(body);
+            resolve({ up: j.uploadTotal || 0, down: j.downloadTotal || 0 });
+          } catch { resolve(null); }
+        });
+      });
+    req.setTimeout(3000, () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+function trafficDelta(baseline, current) {
+  if (!current) return null;
+  const b = baseline || { up: 0, down: 0 };
+  return { up: Math.max(0, current.up - b.up),
+           down: Math.max(0, current.down - b.down) };
+}
+async function pollTrafficTotals() {
+  const cur = await fetchClashTotals();
+  if (!cur || !connectedTag) return;
+  if (!trafficBaseline) trafficBaseline = cur;
+  const d = trafficDelta(trafficBaseline, cur);
+  if (d) sessionTraffic = d;
+}
 function startTraffic() {
   stopTraffic();
+  sessionTraffic = { up: 0, down: 0 };
+  trafficBaseline = null;
+  // База totals сразу при подключении, дальше опрос раз в секунду.
+  pollTrafficTotals();
+  trafficTotalsTimer = setInterval(pollTrafficTotals, 1000);
   const req = http.get(
     { host: '127.0.0.1', port: CLASH_PORT, path: '/traffic' }, (res) => {
       let buf = '';
@@ -405,7 +449,8 @@ function startTraffic() {
             const t = JSON.parse(line);
             if (win && !win.isDestroyed() && connectedTag) {
               win.webContents.send('vpn:traffic',
-                { up: t.up || 0, down: t.down || 0 });
+                { up: t.up || 0, down: t.down || 0,
+                  totalUp: sessionTraffic.up, totalDown: sessionTraffic.down });
             }
           } catch {}
         }
@@ -416,6 +461,7 @@ function startTraffic() {
 }
 function stopTraffic() {
   if (trafficReq) { try { trafficReq.destroy(); } catch {} trafficReq = null; }
+  if (trafficTotalsTimer) { clearInterval(trafficTotalsTimer); trafficTotalsTimer = null; }
 }
 
 function xrayPath() {
@@ -502,8 +548,27 @@ async function stopCore() {
   sendStatus();
 }
 
+// Конфиг ядер нужен для подключения, а главный экран при старте
+// показывается из снимка раньше, чем фоновое обновление подписки
+// дойдёт до applySubscription. Подключение не должно падать с
+// «сначала загрузи подписку»: дожидаемся автообновления сами.
+async function ensureConfig() {
+  if (config) return;
+  if (accountRefreshPromise) { try { await accountRefreshPromise; } catch {} }
+  if (config) return;
+  if (readRefresh()) {
+    try { await refreshAccountInBackground(); } catch {}
+    if (config) return;
+  }
+  const url = readSettings().subUrl;
+  if (url) { try { await applySubscription(url); } catch {} }
+  if (!config) {
+    throw new Error('Не удалось загрузить подписку — проверь интернет и попробуй ещё раз');
+  }
+}
+
 async function startCore(tag) {
-  if (!config) throw new Error('Сначала загрузи подписку');
+  if (!config) await ensureConfig();
   await stopCore();
   if (xrayProfiles[tag]) await startXray(tag);
   const runCfg = buildRunConfig(config, tag, { ruDirect: prefs().ruDirect });
@@ -539,6 +604,7 @@ async function startCore(tag) {
   if (result !== 'ready') {
     try { core.kill('SIGKILL'); } catch {}
     core = null;
+    if (xrayCore) { try { xrayCore.kill('SIGKILL'); } catch {} xrayCore = null; }
     const tail = log.replace(/\x1b\[[0-9;]*m/g, '')
       .trim().split('\n').slice(-3).join(' ');
     throw new Error('sing-box не стартовал. ' + tail);
@@ -581,6 +647,7 @@ function readRefresh() {
 }
 function clearSession() {
   accessToken = null; account = null;
+  config = null; servers = []; xrayProfiles = {}; routingInfo = null;
   try { fs.unlinkSync(sessionFile()); } catch {}
   try {
     const st = readSettings();
@@ -622,17 +689,31 @@ function cabRequest(method, apiPath, body, token) {
 // устройство удалено/сессия отозвана). Сетевой сбой или 5xx сессию
 // не убивают — раньше любой сбой выкидывал на экран входа.
 let sessionRevoked = false;
+// Вход слетает только при явном отзыве сессии сервером, подтверждённом
+// повторным запросом. Один транзиентный 401/403 (моргнула панель, список
+// устройств, бот) сессию не стирает.
+function sessionClearDecision(statuses) {
+  return statuses.length >= 2 &&
+    statuses.every((st) => st === 401 || st === 403);
+}
 async function refreshSession() {
   const refresh = readRefresh();
   if (!refresh) return false;
-  let r;
-  try {
-    r = await cabRequest('POST', '/api/cabinet/auth/refresh',
-                         { refresh_token: refresh, hwid: hwid() });
-  } catch { return false; }  // нет сети — сессия на месте
-  if (r.status === 401 || r.status === 403) {
+  const statuses = [];
+  let r = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      r = await cabRequest('POST', '/api/cabinet/auth/refresh',
+                           { refresh_token: refresh, hwid: hwid() });
+    } catch { return false; }  // нет сети — сессия на месте
+    statuses.push(r.status);
+    if (r.status !== 401 && r.status !== 403) break;
+    if (attempt === 0) await new Promise((res) => setTimeout(res, 1500));
+  }
+  if (sessionClearDecision(statuses)) {
     sessionRevoked = true; clearSession(); return false;
   }
+  if (r.status === 401 || r.status === 403) return false;
   if (r.status !== 200 || !r.data?.access_token) return false;
   accessToken = r.data.access_token;
   if (r.data.refresh_token) saveRefresh(r.data.refresh_token);
@@ -718,6 +799,7 @@ function sendAuth(extra) {
 }
 
 async function finishLogin(tokens) {
+  sessionRevoked = false;
   accessToken = tokens.access_token;
   saveRefresh(tokens.refresh_token);
   await loadAccount();
@@ -736,6 +818,7 @@ onIpc('auth:state', async () => {
   if (cache) {
     account = cache;
     if (!servers.length) servers = readSettings().serversCache || [];
+    // При заходе сразу автообновляем подписку в фоне (сессия жива).
     refreshAccountInBackground();
     return { account, servers, connectedTag, connectedAt, hasSession: true };
   }
@@ -789,7 +872,7 @@ onIpc('auth:logout', async () => {
   } catch {}
   clearSession();
   config = null; servers = [];
-  const st = readSettings(); delete st.accountCache; delete st.serversCache; writeSettings(st);
+  const st = readSettings(); delete st.accountCache; delete st.serversCache; delete st.subUrl; writeSettings(st);
   sendAuth();
   return { ok: true };
 });
@@ -972,14 +1055,55 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // Показываем окно, когда первый кадр готов: без вспышки пустого окна.
   win.once('ready-to-show', () => win.show());
+  // Крестик не закрывает программу, а прячет окно в фон: VPN не рвётся,
+  // приложение живёт в Dock. Полный выход — Cmd+Q / меню приложения.
+  win.on('close', (e) => {
+    if (!isQuitting && process.platform === 'darwin') {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) createWindow();
+  else { win.show(); win.focus(); }
+  // Вернулись в приложение из фона — подписку автообновить, если она
+  // ещё не подгрузилась или давно не обновлялась.
+  if (readRefresh() && (!config || Date.now() - lastSubRefreshAt > 60000)) {
+    refreshAccountInBackground();
+  }
 }
 
 if (app) {
   if (!app.requestSingleInstanceLock()) app.quit();
   else {
-    app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+    app.on('second-instance', () => showWindow());
+    // Клик по иконке в Dock возвращает спрятанное окно.
+    app.on('activate', () => showWindow());
     app.whenReady().then(async () => {
+      // Меню приложения с выходом (Cmd+Q): крестик теперь прячет в фон,
+      // поэтому явный выход должен быть на месте.
+      if (Menu && process.platform === 'darwin') {
+        Menu.setApplicationMenu(Menu.buildFromTemplate([
+          { label: 'Drebol VPN', submenu: [
+            { role: 'about', label: 'О Drebol VPN' },
+            { type: 'separator' },
+            { role: 'hide', label: 'Скрыть Drebol VPN' },
+            { role: 'quit', label: 'Завершить Drebol VPN' },
+          ] },
+          { label: 'Правка', submenu: [
+            { role: 'undo', label: 'Отменить' }, { role: 'redo', label: 'Повторить' },
+            { type: 'separator' },
+            { role: 'cut', label: 'Вырезать' }, { role: 'copy', label: 'Копировать' },
+            { role: 'paste', label: 'Вставить' }, { role: 'selectAll', label: 'Выбрать всё' },
+          ] },
+        ]));
+      }
       createWindow();
+      // Сразу при запуске автообновляем подписку сохранённой сессии,
+      // не дожидаясь запроса интерфейса.
+      if (readRefresh()) refreshAccountInBackground();
       // Автозапуск: синхронизируем login item с настройкой.
       if (process.platform === 'darwin' && app.isPackaged) {
         try { app.setLoginItemSettings({ openAtLogin: prefs().autoLaunch }); } catch {}
@@ -998,9 +1122,14 @@ if (app) {
       }
     });
   }
-  app.on('window-all-closed', async () => { await stopCore(); app.quit(); });
+  app.on('window-all-closed', async () => {
+    // macOS: окно спрятано крестиком — приложение и VPN живут в фоне.
+    if (process.platform === 'darwin' && !isQuitting) return;
+    await stopCore(); app.quit();
+  });
   let quitting = false;
   app.on('before-quit', async (e) => {
+    isQuitting = true;
     if (!quitting && (core || proxyService)) {
       e.preventDefault(); quitting = true;
       await stopCore(); app.quit();
@@ -1010,5 +1139,5 @@ if (app) {
 
 // Экспорт для юнит-тестов в node (в Electron не используется).
 if (typeof module !== 'undefined') {
-  module.exports = { buildRunConfig, buildXrayConfig, cmpVersion, prefs };
+  module.exports = { buildRunConfig, buildXrayConfig, cmpVersion, prefs, trafficDelta, sessionClearDecision };
 }
