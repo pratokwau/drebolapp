@@ -1,4 +1,30 @@
+# Зависимости и сборки
 node_modules/
 dist/
 core/
+windows/core/
+android/build/
+android/libs/
+android/app/src/main/jniLibs/
 *.dmg
+*.exe
+*.apk
+*.apk.idsig
+*.aar
+*.so
+
+# Ключи и секреты — никогда в GitHub
+keystore/
+*.keystore
+*.jks
+pass.txt
+*.pem
+*.key
+.env
+.env.*
+
+# QA-скриншоты и локальный мусор
+qa-*/
+android/qa-*/
+.DS_Store
+*.log

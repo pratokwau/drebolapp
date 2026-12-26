@@ -96,7 +96,7 @@
       ]
     }
   },
-  "description": "Drebol VPN — клиент для macOS и Windows",
+  "description": "Drebol VPN — приложение для macOS, Windows и Android",
   "devDependencies": {
     "electron": "^33.2.1",
     "electron-builder": "^25.1.8"
@@ -109,7 +109,13 @@
     "start": "electron .",
     "dist:arm64": "electron-builder --mac dmg --arm64",
     "dist:x64": "electron-builder --mac dmg --x64",
-    "dist:win": "bash windows/build.sh"
+    "dist:win": "bash windows/build.sh",
+    "test": "node tests/test_main_ipc.js && node tests/test_offline_connect.js && node tests/test_session_clear.js && node tests/test_traffic_totals.js"
   },
-  "version": "0.1.2"
+  "version": "0.1.2",
+  "homepage": "https://github.com/pratokwau/drebolapp/releases/latest",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pratokwau/drebolapp.git"
+  }
 }
