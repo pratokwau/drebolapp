@@ -105,6 +105,7 @@ final class Store {
 
     void clearSession() {
         prefs.edit().remove("session").remove("accountCache")
-                .remove("serversCache").apply();
+                .remove("serversCache").remove("configCache")
+                .remove("configBundleCache").apply();
     }
 }

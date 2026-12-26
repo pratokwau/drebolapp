@@ -43,8 +43,10 @@ import java.util.concurrent.TimeUnit;
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.2.2";
+    static final String VERSION = "0.2.4";
     static final String CAB = "https://cab.drebol.tech";
+    // Зеркало через Германию на случай бана Финляндии у провайдера.
+    static final String MIRROR = "https://denode1.drbl.tech";
     static final int XRAY_PORT = 2413;
     static final int CLASH_PORT = 2414;
     private static final String TAG = "DrebolCore";
@@ -124,8 +126,8 @@ final class Core {
         for (int hop = 0; hop < 6; hop++) {
             HttpURLConnection c = (HttpURLConnection) new URL(current).openConnection();
             c.setRequestMethod(method);
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(20000);
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
             c.setInstanceFollowRedirects(false);
             if (body != null) {
                 c.setDoOutput(true);
@@ -170,7 +172,11 @@ final class Core {
     }
 
     Resp cab(String method, String path, JSONObject body, String token) throws Exception {
-        return http(method, CAB + path, body, token, null);
+        try {
+            return http(method, CAB + path, body, token, null);
+        } catch (Exception e) {
+            return http(method, MIRROR + "/mirror-cab" + path, body, token, null);
+        }
     }
 
     // ---------- сессия: бесконечная, чистка только при явном отказе ----------
@@ -183,6 +189,7 @@ final class Core {
         directSuffixes = null;
         blockSuffixes = null;
         store.clearSession();
+        store.remove("subUrl");
     }
 
     // Вход слетает только при явном отзыве сессии сервером, подтверждённом
@@ -231,10 +238,7 @@ final class Core {
             JSONObject cache = store.getJsonObject("accountCache");
             if (cache != null && store.readRefresh() != null) {
                 account = cache;
-                if (servers.length() == 0) {
-                    JSONArray sc = store.getJsonArray("serversCache");
-                    if (sc != null) servers = sc;
-                }
+                restoreCachedState();
                 String url = store.getString("subUrl", null);
                 if (url != null && config == null) {
                     try { applySubscription(url); } catch (Exception ignored) {}
@@ -257,10 +261,7 @@ final class Core {
             JSONObject cache = store.getJsonObject("accountCache");
             if (cache != null && store.readRefresh() != null) {
                 account = cache;
-                if (servers.length() == 0) {
-                    JSONArray sc = store.getJsonArray("serversCache");
-                    if (sc != null) servers = sc;
-                }
+                restoreCachedState();
                 String url = store.getString("subUrl", null);
                 if (url != null && config == null) {
                     try { applySubscription(url); } catch (Exception ignored) {}
@@ -275,8 +276,9 @@ final class Core {
         account.put("user", me.json);
         account.put("subscription", sub == null ? JSONObject.NULL : sub);
         if (sub != null && sub.has("subscription_url")) {
-            applySubscription(sub.optString("subscription_url"));
             store.putString("subUrl", sub.optString("subscription_url"));
+            try { applySubscription(sub.optString("subscription_url")); }
+            catch (Exception e) { restoreCachedState(); }
         }
         store.putString("accountCache", account.toString());
         return account;
@@ -286,10 +288,18 @@ final class Core {
         JSONObject r = stateJson();
         if (account != null) return r;
         boolean hasSession = store.readRefresh() != null;
-        if (!hasSession) {
+        if (!hasSession && store.getString("subUrl", null) == null) {
             r.put("account", JSONObject.NULL);
             r.put("servers", new JSONArray());
             r.put("hasSession", false);
+            return r;
+        }
+        // Конфиг уже загружался хоть раз — сразу главный экран и
+        // подключение из кэша, без ожидания cab/sub.
+        if (restoreCachedState()) {
+            refreshInBackground();
+            r = stateJson();
+            r.put("hasSession", true);
             return r;
         }
         JSONObject cache = store.getJsonObject("accountCache");
@@ -299,7 +309,7 @@ final class Core {
                 JSONArray sc = store.getJsonArray("serversCache");
                 if (sc != null) servers = sc;
             }
-            refreshAccountInBackground();
+            refreshInBackground();
             r = stateJson();
             r.put("hasSession", true);
             return r;
@@ -331,6 +341,15 @@ final class Core {
         });
         accountRefreshFuture = f;
         return f;
+    }
+
+    void refreshInBackground() {
+        if (store.readRefresh() != null) { refreshAccountInBackground(); return; }
+        String url = store.getString("subUrl", null);
+        if (url != null) io.execute(() -> {
+            try { applySubscription(url); sendAuth(null); }
+            catch (Exception ignored) {}
+        });
     }
 
     // Вернулись в приложение из фона — подписку автообновить, если она
@@ -484,6 +503,18 @@ final class Core {
         Double intervalHours;
     }
 
+    static String mirrorSubUrl(String url) {
+        try {
+            URL u = new URL(url);
+            String host = u.getHost();
+            if (host.equals("sub.drbl.tech") || host.equals("key.drbl.tech")) {
+                return MIRROR + "/mirror-sub" + u.getPath()
+                        + (u.getQuery() != null ? "?" + u.getQuery() : "");
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     SubResult fetchSubscription(String url, String ua) throws Exception {
         Map<String, String> h = new LinkedHashMap<>();
         h.put("User-Agent", ua);
@@ -491,7 +522,14 @@ final class Core {
         h.put("x-device-os", "Android");
         h.put("x-ver-os", Build.VERSION.RELEASE);
         h.put("x-device-model", deviceName());
-        Resp r = http("GET", url, null, null, h);
+        Resp r;
+        try {
+            r = http("GET", url, null, null, h);
+        } catch (Exception e) {
+            String m = mirrorSubUrl(url);
+            if (m == null) throw e;
+            r = http("GET", m, null, null, h);
+        }
         if (r.status != 200) throw new Exception("Панель ответила " + r.status);
         SubResult out = new SubResult();
         String body = r.body.trim();
@@ -521,17 +559,50 @@ final class Core {
         if (!(r.config instanceof JSONObject)) {
             throw new Exception("Подписка отдала не sing-box конфиг. Проверь ссылку.");
         }
-        config = (JSONObject) r.config;
-        subUpdateIntervalHours = r.intervalHours;
-        scheduleSubAutoUpdate();
-        xrayProfiles.clear();
-        directSuffixes = null;
-        blockSuffixes = null;
-        if (xr != null && xr.config instanceof JSONArray) {
-            try { parseXraySubscription((JSONArray) xr.config); } catch (Exception ignored) {}
+        JSONObject prevConfig = config;
+        Map<String, JSONArray> prevXray = new LinkedHashMap<>(xrayProfiles);
+        List<String> prevDirect = directSuffixes, prevBlock = blockSuffixes;
+        JSONArray prevServers = servers;
+        Double prevInterval = subUpdateIntervalHours;
+        try {
+            config = (JSONObject) r.config;
+            subUpdateIntervalHours = r.intervalHours;
+            scheduleSubAutoUpdate();
+            xrayProfiles.clear();
+            directSuffixes = null;
+            blockSuffixes = null;
+            if (xr != null && xr.config instanceof JSONArray) {
+                try { parseXraySubscription((JSONArray) xr.config); } catch (Exception ignored) {}
+            }
+            servers = mergeServers(parseServers(config));
+        } catch (Exception e) {
+            // Ошибка обновления не ломает сохранённый конфиг.
+            config = prevConfig; xrayProfiles.clear(); xrayProfiles.putAll(prevXray);
+            directSuffixes = prevDirect; blockSuffixes = prevBlock;
+            servers = prevServers; subUpdateIntervalHours = prevInterval;
+            throw e;
         }
-        servers = mergeServers(parseServers(config));
         store.putString("serversCache", servers.toString());
+        // Полный кэш на диск: sing-box + CDN-профили -2 + роутинг +
+        // список серверов. Подключение после рестарта не требует
+        // доступа к подписке вообще, все страны и Автовыбор из кэша.
+        try {
+            store.putString("configCache", config.toString());
+            JSONObject bundle = new JSONObject();
+            bundle.put("config", config);
+            JSONObject xp = new JSONObject();
+            for (Map.Entry<String, JSONArray> e : xrayProfiles.entrySet()) {
+                xp.put(e.getKey(), e.getValue());
+            }
+            bundle.put("xrayProfiles", xp);
+            bundle.put("directSuffixes", directSuffixes == null
+                    ? JSONObject.NULL : new JSONArray(directSuffixes));
+            bundle.put("blockSuffixes", blockSuffixes == null
+                    ? JSONObject.NULL : new JSONArray(blockSuffixes));
+            bundle.put("servers", servers);
+            bundle.put("savedAt", System.currentTimeMillis());
+            store.putString("configBundleCache", bundle.toString());
+        } catch (Exception ignored) {}
         lastSubRefreshAt = System.currentTimeMillis();
     }
 
@@ -677,24 +748,19 @@ final class Core {
     }
 
     JSONObject refreshSubscription() throws Exception {
-        String wasConnected = connectedTag;
-        if (account != null) {
+        if (account != null && store.readRefresh() != null) {
             JSONObject fresh = loadAccount();
-            if (fresh == null) throw new Exception("Сессия завершена — войди заново");
+            if (fresh == null && config == null) {
+                throw new Exception("Сессия завершена — войди заново");
+            }
         } else {
             String url = store.getString("subUrl", null);
             if (url == null) throw new Exception("Нет подписки для обновления");
             applySubscription(url);
         }
         if (servers.length() == 0) throw new Exception("В подписке нет серверов");
-        if (wasConnected != null) {
-            boolean exists = false;
-            for (int i = 0; i < servers.length(); i++) {
-                if (wasConnected.equals(servers.getJSONObject(i).optString("tag"))) exists = true;
-            }
-            if (exists) connect(wasConnected);
-            else disconnectInternal(true);
-        }
+        // Обновление не трогает живое подключение и не разрывает его
+        // при ошибке: новый конфиг применится при следующем подключении.
         return stateJson();
     }
 
@@ -1012,8 +1078,79 @@ final class Core {
     // показывается из снимка раньше, чем фоновое обновление подписки
     // дойдёт до applySubscription. Подключение не должно падать с
     // «сначала загрузи подписку»: дожидаемся автообновления сами.
+    boolean loadConfigCache() {
+        try {
+            JSONObject bundle = store.getJsonObject("configBundleCache");
+            if (bundle != null && bundle.has("config")) {
+                config = bundle.getJSONObject("config");
+                xrayProfiles.clear();
+                JSONObject xp = bundle.optJSONObject("xrayProfiles");
+                if (xp != null) {
+                    JSONArray names = xp.names();
+                    if (names != null) for (int i = 0; i < names.length(); i++) {
+                        xrayProfiles.put(names.getString(i),
+                                xp.getJSONArray(names.getString(i)));
+                    }
+                }
+                directSuffixes = jsonStringList(bundle.optJSONArray("directSuffixes"));
+                blockSuffixes = jsonStringList(bundle.optJSONArray("blockSuffixes"));
+                JSONArray cachedServers = bundle.optJSONArray("servers");
+                servers = cachedServers != null && cachedServers.length() > 0
+                        ? cachedServers : mergeServers(parseServers(config));
+                return true;
+            }
+            String cached = store.getString("configCache", null);
+            if (cached != null) {
+                config = new JSONObject(cached);
+                servers = mergeServers(parseServers(config));
+                return true;
+            }
+        } catch (Exception ignored) { config = null; }
+        return false;
+    }
+
+    static List<String> jsonStringList(JSONArray a) throws Exception {
+        if (a == null) return null;
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+        return out;
+    }
+
+    // Подключение НЕ требует доступа к подписке: конфиг хоть раз
+    // загружался — страны и Автовыбор из кэша, обновление только фоном.
+    boolean restoreCachedState() {
+        if (config == null) loadConfigCache();
+        if (servers.length() == 0) {
+            JSONArray sc = store.getJsonArray("serversCache");
+            if (sc != null) servers = sc;
+        }
+        if (account == null) {
+            JSONObject cache = store.getJsonObject("accountCache");
+            if (cache != null) account = cache;
+        }
+        if (account == null && config != null
+                && (store.readRefresh() != null
+                    || store.getString("subUrl", null) != null)) {
+            try {
+                account = new JSONObject();
+                account.put("user", new JSONObject());
+                account.put("subscription", JSONObject.NULL);
+                account.put("offlineCache", true);
+            } catch (Exception ignored) {}
+        }
+        return config != null;
+    }
+
     void ensureConfig() throws Exception {
         if (config != null) return;
+        if (store.readRefresh() != null
+                || store.getString("subUrl", null) != null) {
+            restoreCachedState();
+        }
+        if (config != null) {
+            refreshInBackground();
+            return;
+        }
         Future<?> running = accountRefreshFuture;
         if (running != null) {
             try { running.get(60, TimeUnit.SECONDS); } catch (Exception ignored) {}
