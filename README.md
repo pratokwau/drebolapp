@@ -73,32 +73,6 @@ Apple M1/M2/M3/M4 — берите Apple Silicon, если Intel — Intel.
    из этого источника — разрешите.
 2. Войдите тем же способом, что в кабинете, и нажмите подключение.
 
-## Чего пока нет
-
-- Подписи Apple Developer и Microsoft: из-за этого при первом запуске
-  появляются предупреждения выше. Это нормально для текущей сборки.
-- На macOS и Windows подключение идёт через системный прокси: браузеры
-  и приложения, которые его уважают, идут через VPN. На Android —
-  полноценный VPN-туннель системы.
-
-## Для разработчиков
-
-Собственный клиент Drebol VPN, не форк. Интерфейс свой, внутри готовые
-ядра [sing-box](https://github.com/SagerNet/sing-box) и
-[xray-core](https://github.com/XTLS/Xray-core).
-
-```bash
-npm install
-npm test            # тесты
-npm start           # запуск в разработке
-npm run dist:arm64  # macOS Apple Silicon
-npm run dist:x64    # macOS Intel
-npm run dist:win    # Windows
-```
-
-Android собирается скриптом `android/build.sh`, подробности — в
-`android/README.md`. Ядра и ключи подписи в репозиторий не кладутся.
-
 ## Поддержка
 
 Вопросы и проблемы: [@drebolvpn_supbot](https://t.me/drebolvpn_supbot).
