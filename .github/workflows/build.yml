@@ -1,0 +1,51 @@
+name: Build Drebol VPN macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Restore logo images (stored base64)
+        run: |
+          mkdir -p build renderer renderer/fonts
+          base64 -D -i assets/pillow.b64 -o renderer/pillow.png
+          cp renderer/pillow.png build/icon.png
+          base64 -D -i assets/Unbounded.woff2.b64 -o renderer/fonts/Unbounded.woff2
+          base64 -D -i assets/Manrope.woff2.b64 -o renderer/fonts/Manrope.woff2
+
+      - name: Download sing-box core (universal)
+        env:
+          SING_BOX_VERSION: 1.14.11
+        run: |
+          mkdir -p core /tmp/sb
+          for arch in arm64 amd64; do
+            curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-darwin-${arch}.tar.gz" -o /tmp/sb/$arch.tar.gz
+            tar -xzf /tmp/sb/$arch.tar.gz -C /tmp/sb
+            mv /tmp/sb/sing-box-${SING_BOX_VERSION}-darwin-${arch}/sing-box /tmp/sb/sing-box-$arch
+          done
+          lipo -create /tmp/sb/sing-box-arm64 /tmp/sb/sing-box-amd64 -output core/sing-box
+          chmod +x core/sing-box
+          file core/sing-box
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build .dmg
+        run: npm run dist:arm64
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Drebol-VPN-dmg
+          path: dist/*.dmg
