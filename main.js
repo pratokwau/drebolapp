@@ -1,4 +1,4 @@
-// Drebol VPN desktop — macOS 0.3.3 / Windows 0.1.0
+// Drebol VPN desktop — macOS 0.3.5 / Windows 0.1.2
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -124,7 +124,30 @@ function corePath() {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-function fetchSubscription(url, ua, redirects = 0) {
+// Зеркало подписки и кабинета через Германию: Финляндия (sub/key/cab)
+// может быть в бане ТСПУ у провайдера, тогда напрямую не грузится
+// ничего и не подключается ни одна страна. denode1.drbl.tech —
+// немецкий IP с валидным сертификатом, nginx проксирует на Финляндию.
+const MIRROR = 'https://denode1.drbl.tech';
+function mirrorSubUrl(url) {
+  try {
+    const u = new URL(url);
+    if (['sub.drbl.tech', 'key.drbl.tech'].includes(u.hostname)) {
+      return MIRROR + '/mirror-sub' + u.pathname + u.search;
+    }
+  } catch {}
+  return null;
+}
+async function fetchSubscription(url, ua) {
+  try {
+    return await fetchSubscriptionOnce(url, ua);
+  } catch (e) {
+    const m = mirrorSubUrl(url);
+    if (!m) throw e;
+    return fetchSubscriptionOnce(m, ua);
+  }
+}
+function fetchSubscriptionOnce(url, ua, redirects = 0) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, {
       headers: {
@@ -134,12 +157,12 @@ function fetchSubscription(url, ua, redirects = 0) {
         'x-ver-os': deviceInfo().osVersion,
         'x-device-model': deviceInfo().name,
       },
-      timeout: 20000,
+      timeout: 8000,
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         if (redirects >= 5) { res.resume(); return reject(new Error('Подписка зациклила редиректы')); }
-        return resolve(fetchSubscription(res.headers.location, ua, redirects + 1));
+        return resolve(fetchSubscriptionOnce(res.headers.location, ua, redirects + 1));
       }
       let body = '';
       res.setEncoding('utf8');
@@ -192,6 +215,9 @@ async function applySubscription(url) {
     fetchSubscription(url),
     fetchSubscription(url, `Happ/2.0 (Drebol VPN ${OS_NAME})`).catch(() => null),
   ]);
+  const prev = { config, xrayProfiles, routingInfo, servers,
+                 subUpdateIntervalHours };
+  try {
   config = r.config;
   subUpdateIntervalHours = r.updateIntervalHours;
   scheduleSubAutoUpdate();
@@ -205,6 +231,21 @@ async function applySubscription(url) {
   // Снимок списка серверов (без ключей конфига): следующий старт сразу
   // покажет главный экран из кэша, сеть догонит в фоне.
   const st = readSettings(); st.serversCache = servers; writeSettings(st);
+  // Кэш конфига на диск: рестарт приложения при забаненной Финляндии
+  // не должен убивать подключение ко всем странам.
+  try {
+    fs.mkdirSync(userDir(), { recursive: true });
+    fs.writeFileSync(path.join(userDir(), 'config-cache.json'),
+      JSON.stringify({ config, xrayProfiles, routingInfo, servers, savedAt: Date.now() }),
+      { mode: 0o600 });
+  } catch {}
+  } catch (e) {
+    // Ошибка обновления никогда не ломает уже сохранённый конфиг:
+    // подключение по кэшу обязано продолжать работать.
+    ({ config, xrayProfiles, routingInfo, servers,
+       subUpdateIntervalHours } = prev);
+    throw e;
+  }
   lastSubRefreshAt = Date.now();
   return r;
 }
@@ -597,8 +638,47 @@ async function stopCore() {
 // показывается из снимка раньше, чем фоновое обновление подписки
 // дойдёт до applySubscription. Подключение не должно падать с
 // «сначала загрузи подписку»: дожидаемся автообновления сами.
+function loadConfigCache() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(userDir(), 'config-cache.json'), 'utf8'));
+    if (c && c.config) {
+      config = c.config; xrayProfiles = c.xrayProfiles || {};
+      routingInfo = c.routingInfo || null;
+      servers = (Array.isArray(c.servers) && c.servers.length)
+        ? c.servers : mergeServers(parseServers(config));
+      return true;
+    }
+  } catch {}
+  return false;
+}
+// Подключение НЕ требует доступа к подписке: если конфиг хоть раз
+// загружался, страны и Автовыбор живут из кэша на диске, а обновление
+// идёт только фоном и его ошибка подключение не блокирует.
+function restoreCachedState() {
+  if (!config) loadConfigCache();
+  const st = readSettings();
+  if (!servers.length && Array.isArray(st.serversCache)) {
+    servers = st.serversCache;
+  }
+  if (!account && st.accountCache) account = st.accountCache;
+  if (!account && config && (readRefresh() || st.subUrl)) {
+    account = { user: {}, subscription: null, offlineCache: true };
+  }
+  return !!config;
+}
+function refreshInBackground() {
+  if (readRefresh()) { refreshAccountInBackground().catch(() => {}); return; }
+  const url = readSettings().subUrl;
+  if (url) applySubscription(url).then(() => sendAuth()).catch(() => {});
+}
 async function ensureConfig() {
   if (config) return;
+  if (readRefresh() || readSettings().subUrl) restoreCachedState();
+  if (config) {
+    // Сеть догонит в фоне, подключение не ждёт подписку вообще.
+    refreshInBackground();
+    return;
+  }
   if (accountRefreshPromise) { try { await accountRefreshPromise; } catch {} }
   if (config) return;
   if (readRefresh()) {
@@ -694,19 +774,26 @@ function clearSession() {
   accessToken = null; account = null;
   config = null; servers = []; xrayProfiles = {}; routingInfo = null;
   try { fs.unlinkSync(sessionFile()); } catch {}
+  try { fs.unlinkSync(path.join(userDir(), 'config-cache.json')); } catch {}
   try {
     const st = readSettings();
-    if (st.accountCache || st.serversCache) {
-      delete st.accountCache; delete st.serversCache; writeSettings(st);
-    }
+    delete st.accountCache; delete st.serversCache; delete st.subUrl;
+    writeSettings(st);
   } catch {}
 }
 
-function cabRequest(method, apiPath, body, token) {
+async function cabRequest(method, apiPath, body, token) {
+  try {
+    return await cabRequestOnce(CAB, method, apiPath, body, token);
+  } catch (e) {
+    return cabRequestOnce(MIRROR + '/mirror-cab', method, apiPath, body, token);
+  }
+}
+function cabRequestOnce(base, method, apiPath, body, token) {
   return new Promise((resolve, reject) => {
     const payload = body ? JSON.stringify(body) : null;
-    const req = https.request(CAB + apiPath, {
-      method, timeout: 20000,
+    const req = https.request(base + apiPath, {
+      method, timeout: 8000,
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
@@ -783,7 +870,7 @@ async function loadAccount() {
     const cache = readSettings().accountCache;
     if (cache && readRefresh()) {
       account = cache;
-      if (!servers.length) servers = readSettings().serversCache || [];
+      restoreCachedState();
       const url = readSettings().subUrl;
       if (url && !config) { try { await applySubscription(url); } catch {} }
       return account;
@@ -803,7 +890,7 @@ async function loadAccount() {
     const cache = readSettings().accountCache;
     if (cache && readRefresh()) {
       account = cache;
-      if (!servers.length) servers = readSettings().serversCache || [];
+      restoreCachedState();
       const url = readSettings().subUrl;
       if (url && !config) { try { await applySubscription(url); } catch {} }
       return account;
@@ -813,8 +900,9 @@ async function loadAccount() {
   const sub = subResp.status === 200 ? (subResp.data?.subscription || null) : null;
   account = { user: me.data, subscription: sub };
   if (sub?.subscription_url) {
-    await applySubscription(sub.subscription_url);
     const st = readSettings(); st.subUrl = sub.subscription_url; writeSettings(st);
+    try { await applySubscription(sub.subscription_url); }
+    catch { restoreCachedState(); /* подписка недоступна — живём на кэше */ }
   }
   // Снимок аккаунта без токенов: следующий старт — сразу главный экран.
   const st = readSettings(); st.accountCache = account; writeSettings(st);
@@ -858,13 +946,20 @@ onIpc('auth:state', async () => {
   // живом токене не показываем вообще.
   if (account) return { account, servers, connectedTag, connectedAt };
   const hasSession = !!readRefresh();
-  if (!hasSession) return { account: null, servers: [], connectedTag, connectedAt, hasSession: false };
+  if (!hasSession && !readSettings().subUrl) {
+    return { account: null, servers: [], connectedTag, connectedAt, hasSession: false };
+  }
+  // Конфиг уже загружался хоть раз — сразу главный экран и подключение
+  // из кэша, без ожидания cab/sub. Обновление только фоном.
+  if (restoreCachedState()) {
+    refreshInBackground();
+    return { account, servers, connectedTag, connectedAt, hasSession: true };
+  }
   const cache = readSettings().accountCache;
   if (cache) {
     account = cache;
     if (!servers.length) servers = readSettings().serversCache || [];
-    // При заходе сразу автообновляем подписку в фоне (сессия жива).
-    refreshAccountInBackground();
+    refreshInBackground();
     return { account, servers, connectedTag, connectedAt, hasSession: true };
   }
   // Токен есть, снимка ещё нет (первый старт после входа старой версией):
@@ -960,20 +1055,17 @@ onIpc('sub:load', async (_e, url) => {
   return { servers };
 });
 async function refreshSubscription() {
-  const wasConnected = connectedTag;
-  if (account) {
+  if (account && readRefresh()) {
     const fresh = await loadAccount();
-    if (!fresh) throw new Error('Сессия завершена — войди заново');
+    if (!fresh && !config) throw new Error('Сессия завершена — войди заново');
   } else {
     const url = readSettings().subUrl;
     if (!url) throw new Error('Нет подписки для обновления');
     await applySubscription(url);
   }
   if (!servers.length) throw new Error('В подписке нет серверов');
-  // Подключены — переподключаемся на тот же сервер с новым конфигом.
-  if (wasConnected && servers.some((s) => s.tag === wasConnected)) {
-    await startCore(wasConnected);
-  }
+  // Обновление не трогает живое подключение: новый конфиг применится
+  // при следующем подключении, ошибка обновления его не разрывает.
   return { account, servers, connectedTag, connectedAt };
 }
 onIpc('sub:refresh', async () => refreshSubscription());
@@ -1240,5 +1332,5 @@ if (app) {
 
 // Экспорт для юнит-тестов в node (в Electron не используется).
 if (typeof module !== 'undefined') {
-  module.exports = { buildRunConfig, buildXrayConfig, cmpVersion, prefs, trafficDelta, sessionClearDecision };
+  module.exports = { buildRunConfig, buildXrayConfig, cmpVersion, prefs, trafficDelta, sessionClearDecision, ensureConfig, restoreCachedState };
 }

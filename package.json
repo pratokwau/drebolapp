@@ -111,5 +111,5 @@
     "dist:x64": "electron-builder --mac dmg --x64",
     "dist:win": "bash windows/build.sh"
   },
-  "version": "0.3.3"
+  "version": "0.1.2"
 }
