@@ -2,7 +2,7 @@
 # Сборка Windows exe: electron-builder win-unpacked + makensis (без wine).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.2}"
 for f in windows/core/sing-box.exe windows/core/xray.exe windows/core/geosite-category-ru.srs windows/core/geoip-ru.srs; do
   [ -f "$f" ] || { echo "Нет $f — скачай ядра Windows (sing-box v1.14.11, xray v26.12.22)"; exit 1; }
 done
