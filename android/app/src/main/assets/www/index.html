@@ -359,11 +359,11 @@
       html += subInfoLines() ||
         '<div class="sub-line">Подписки пока нет — оформи в боте, триал 5 дней</div>';
     } else {
-      const left = sub.time_left_display ||
-        (sub.days_left != null ? '<span class="hide-compact">осталось </span>' + sub.days_left + ' ' + daysWord(sub.days_left) : '');
+      const left = sub.time_left_display ? esc(sub.time_left_display)
+        : (sub.days_left != null ? '<span class="hide-compact">осталось </span>' + sub.days_left + ' ' + daysWord(sub.days_left) : '');
       html += '<div class="sub-line">' +
         (sub.is_trial ? 'Триал ' : '<span class="hide-compact">Подписка </span>') + 'до ' + fmtDate(sub.end_date) +
-        (left ? ' · ' + esc(left) : '') + '</div>';
+        (left ? ' · ' + left : '') + '</div>';
       html += '<div class="sub-line dim">Устройств: ' + (sub.device_limit || '—') +
         (sub.traffic_limit_gb
           ? ' · трафик: ' + esc(sub.traffic_used_gb) + ' / ' + esc(sub.traffic_limit_gb) + ' ГБ'
@@ -561,8 +561,19 @@
       compactTick = false;
       const y = e.target.scrollTop;
       if (y > 24) document.body.classList.add('compact');
-      else if (y <= 0) document.body.classList.remove('compact');
+      else if (y <= 0 && e.target.scrollHeight > e.target.clientHeight + 8)
+        document.body.classList.remove('compact');
     });
+  }, { passive: true });
+  $('servers').addEventListener('wheel', (e) => {
+    if (e.deltaY < 0 && $('servers').scrollTop <= 0)
+      document.body.classList.remove('compact');
+  }, { passive: true });
+  let touchY = null;
+  $('servers').addEventListener('touchstart', (e) => { touchY = e.touches[0].clientY; }, { passive: true });
+  $('servers').addEventListener('touchmove', (e) => {
+    if (touchY != null && e.touches[0].clientY - touchY > 40 && $('servers').scrollTop <= 0)
+      document.body.classList.remove('compact');
   }, { passive: true });
 
   let loadingSub = false;
