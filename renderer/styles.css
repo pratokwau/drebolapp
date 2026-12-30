@@ -119,9 +119,15 @@ img { display: inline-block; }
 .sub-line { font-size: 13px; line-height: 1.55; }
 .sub-line.dim { color: #9a9a9a; }
 .sub-line.err { color: #f87171; }
-.bottom-bar { display: flex; gap: 8px; margin-top: 14px; }
-.bottom-bar button { flex: 1; padding: 11px 4px; font-size: 12px; font-weight: 700;
+.bottom-bar { display: flex; gap: 6px; margin-top: 14px; }
+.bottom-bar button { flex: 1 1 0; min-width: 0; padding: 11px 2px; font-size: 12px; font-weight: 700;
   background: linear-gradient(180deg, #2a2a2a, #262626); color: #d6d6d6; border: 1px solid #404040; border-radius: 13px; }
+/* Ширина пропорциональна подписи: «Telegram-бот» не обрезается при видимой «Выйти» */
+.bottom-bar button[data-link="bot"] { flex-grow: 1.42; }
+.bottom-bar button[data-link="support"] { flex-grow: 1.08; }
+.bottom-bar button[data-link="cabinet"] { flex-grow: .88; }
+.bottom-bar #logout { flex-grow: .68; }
+@media (max-width: 430px) { .bottom-bar button { font-size: 11px; } }
 .bottom-bar button:hover { border-color: #8a8a8a; transform: translateY(-1px); }
 [hidden] { display: none !important; }
 #sub-info-card { display: flex; align-items: flex-start; gap: 10px; }
@@ -171,9 +177,10 @@ img { display: inline-block; }
 }
 
 /* QA 0.3.0: настройки прокручиваются, ничего не перекрывает нижнюю панель */
-#screen-settings { overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
-#screen-settings::-webkit-scrollbar { width: 6px; }
-#screen-settings::-webkit-scrollbar-thumb { background: #404040; border-radius: 3px; }
+#screen-settings, #screen-welcome { overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+#screen-settings::-webkit-scrollbar, #screen-welcome::-webkit-scrollbar { width: 6px; }
+#screen-settings::-webkit-scrollbar-thumb, #screen-welcome::-webkit-scrollbar-thumb { background: #404040; border-radius: 3px; }
+#screen-welcome > * { flex: none; }
 .bottom-bar button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-height: 640px) {
   .logo { height: 92px; margin-bottom: 8px; }

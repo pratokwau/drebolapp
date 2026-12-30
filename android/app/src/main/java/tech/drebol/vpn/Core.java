@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.2.4";
+    static final String VERSION = "0.2.5";
     static final String CAB = "https://cab.drebol.tech";
     // Зеркало через Германию на случай бана Финляндии у провайдера.
     static final String MIRROR = "https://denode1.drbl.tech";
@@ -70,6 +70,19 @@ final class Core {
     private List<String> directSuffixes;
     private List<String> blockSuffixes;
     private boolean sessionRevoked;
+    private JSONObject subInfo;              // заголовки подписки панели
+    private String authMode;                 // account | manual | null
+    private boolean pendingSessionClear;     // сессия отозвана, VPN ещё жив
+    private boolean switchingCore;
+    private volatile int sessionGen;
+    private final java.util.concurrent.locks.ReentrantLock refreshLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.concurrent.locks.ReentrantLock loadLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.concurrent.locks.ReentrantLock applyLock =
+            new java.util.concurrent.locks.ReentrantLock();
+    private final java.util.concurrent.locks.ReentrantLock connectLock =
+            new java.util.concurrent.locks.ReentrantLock();
     private volatile boolean authPolling;
     private Process xrayProcess;
     private Thread trafficThread;
@@ -107,6 +120,7 @@ final class Core {
         p.put("autoUpdateCheck", store.getBool("autoUpdateCheck", true));
         p.put("version", VERSION);
         p.put("arch", "android");
+        p.put("platform", "android");
         return p;
     }
 
@@ -146,7 +160,17 @@ final class Core {
             }
             int status = c.getResponseCode();
             if (status >= 300 && status < 400 && c.getHeaderField("Location") != null) {
-                current = new URL(new URL(current), c.getHeaderField("Location")).toString();
+                URL next = new URL(new URL(current), c.getHeaderField("Location"));
+                String host = next.getHost();
+                // Токены/HWID не уходят на чужие хосты и в http.
+                if (!"https".equals(next.getProtocol())
+                        || !(host.endsWith(".drbl.tech")
+                             || host.endsWith(".drebol.tech")
+                             || host.equals("drebol.tech"))) {
+                    c.disconnect();
+                    throw new Exception("Сервер перенаправил на чужой адрес — запрос не выполнен");
+                }
+                current = next.toString();
                 c.disconnect();
                 continue;
             }
@@ -157,7 +181,12 @@ final class Core {
                 try (BufferedReader r = new BufferedReader(
                         new InputStreamReader(in, StandardCharsets.UTF_8))) {
                     char[] buf = new char[8192]; int n;
-                    while ((n = r.read(buf)) > 0) sb.append(buf, 0, n);
+                    while ((n = r.read(buf)) > 0) {
+                        sb.append(buf, 0, n);
+                        if (sb.length() > 5 * 1024 * 1024) {
+                            throw new Exception("Ответ сервера слишком большой");
+                        }
+                    }
                 }
                 text = sb.toString();
             }
@@ -175,21 +204,38 @@ final class Core {
         try {
             return http(method, CAB + path, body, token, null);
         } catch (Exception e) {
+            boolean safe = "GET".equals(method)
+                    || e instanceof java.net.UnknownHostException
+                    || e instanceof java.net.ConnectException;
+            if (!safe) throw e;
             return http(method, MIRROR + "/mirror-cab" + path, body, token, null);
         }
     }
 
     // ---------- сессия: бесконечная, чистка только при явном отказе ----------
     void clearSessionState() {
+        sessionGen++;
+        authPolling = false;
+        if (subUpdateThread != null) { subUpdateThread.interrupt(); subUpdateThread = null; }
+        subUpdateIntervalHours = null;
         accessToken = null;
         account = null;
+        authMode = null;
+        store.clearSession();
+        store.remove("subUrl");
+        // Живое подключение не осиротить: конфиг/серверы остаются для
+        // пинга и отключения, полная чистка — после отключения.
+        if (connectedTag != null || vpnRunning) { pendingSessionClear = true; return; }
         config = null;
         servers = new JSONArray();
         xrayProfiles.clear();
         directSuffixes = null;
         blockSuffixes = null;
-        store.clearSession();
-        store.remove("subUrl");
+        subInfo = null;
+        store.remove("subInfoCache");
+        for (String f : new String[]{"sing-box.json", "xray.json", "cache.db"}) {
+            try { new File(ctx.getFilesDir(), f).delete(); } catch (Exception ignored) {}
+        }
     }
 
     // Вход слетает только при явном отзыве сессии сервером, подтверждённом
@@ -202,6 +248,14 @@ final class Core {
     }
 
     boolean refreshSession() {
+        // Single-flight: автообновление, фон и ручной refresh не должны
+        // параллельно дёргать /refresh одним токеном.
+        refreshLock.lock();
+        try { return refreshSessionInner(); }
+        finally { refreshLock.unlock(); }
+    }
+
+    private boolean refreshSessionInner() {
         String refresh = store.readRefresh();
         if (refresh == null) return false;
         List<Integer> statuses = new ArrayList<>();
@@ -218,6 +272,11 @@ final class Core {
             if (attempt == 0) {
                 try { Thread.sleep(1500); }
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+                String fresh = store.readRefresh();
+                if (fresh != null && !fresh.equals(refresh)) {
+                    refresh = fresh;
+                    statuses.clear();
+                }
             }
         }
         if (sessionClearDecision(statuses)) {
@@ -233,6 +292,14 @@ final class Core {
     }
 
     JSONObject loadAccount() throws Exception {
+        loadLock.lock();
+        try { return loadAccountInner(); }
+        finally { loadLock.unlock(); }
+    }
+
+    private JSONObject loadAccountInner() throws Exception { return loadAccountInner(0); }
+
+    private JSONObject loadAccountInner(int attempt) throws Exception {
         if (accessToken == null && !refreshSession()) {
             if (sessionRevoked) { clearSessionState(); return null; }
             JSONObject cache = store.getJsonObject("accountCache");
@@ -247,13 +314,25 @@ final class Core {
             }
             return null;
         }
+        int gen = sessionGen;
         Future<Resp> meF = io.submit(() -> cab("GET", "/api/cabinet/auth/me", null, accessToken));
         Future<Resp> subF = io.submit(() -> cab("GET", "/api/cabinet/subscription", null, accessToken));
-        Resp me = meF.get(30, TimeUnit.SECONDS);
-        Resp subResp = subF.get(30, TimeUnit.SECONDS);
+        Resp me, subResp;
+        try {
+            me = meF.get(30, TimeUnit.SECONDS);
+            subResp = subF.get(30, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            meF.cancel(true); subF.cancel(true);
+            JSONObject cache = store.getJsonObject("accountCache");
+            if (cache != null && store.readRefresh() != null) {
+                account = cache; restoreCachedState(); return account;
+            }
+            return null;
+        }
+        if (gen != sessionGen) return null;
         if (me.status == 401 || subResp.status == 401) {
             accessToken = null;
-            if (refreshSession()) return loadAccount();
+            if (attempt < 1 && refreshSession()) return loadAccountInner(attempt + 1);
             if (sessionRevoked) { clearSessionState(); return null; }
         }
         if (me.status != 200 || me.json == null) {
@@ -270,15 +349,36 @@ final class Core {
             }
             return null;
         }
-        JSONObject sub = subResp.status == 200 && subResp.json != null
-                ? subResp.json.optJSONObject("subscription") : null;
+        // Транзиентная ошибка /subscription при живом /me не должна
+        // превращаться в «Подписки пока нет» и затирать снимок.
+        JSONObject sub;
+        if (subResp.status == 200 && subResp.json != null) {
+            sub = subResp.json.optJSONObject("subscription");
+        } else {
+            JSONObject prev = account != null ? account
+                    : store.getJsonObject("accountCache");
+            sub = prev != null ? prev.optJSONObject("subscription") : null;
+        }
         account = new JSONObject();
         account.put("user", me.json);
         account.put("subscription", sub == null ? JSONObject.NULL : sub);
+        authMode = "account";
         if (sub != null && sub.has("subscription_url")) {
             store.putString("subUrl", sub.optString("subscription_url"));
             try { applySubscription(sub.optString("subscription_url")); }
-            catch (Exception e) { restoreCachedState(); }
+            catch (Exception e) {
+                if (e instanceof SubException && ((SubException) e).info != null) {
+                    subInfo = ((SubException) e).info;
+                }
+                restoreCachedState();
+            }
+        }
+        if ((sub == null || !sub.has("subscription_url"))
+                && subResp.status == 200 && connectedTag == null) {
+            config = null; servers = new JSONArray();
+            xrayProfiles.clear(); directSuffixes = null; blockSuffixes = null;
+            store.remove("serversCache"); store.remove("configCache");
+            store.remove("configBundleCache"); store.remove("subUrl");
         }
         store.putString("accountCache", account.toString());
         return account;
@@ -286,11 +386,13 @@ final class Core {
 
     JSONObject authState() throws Exception {
         JSONObject r = stateJson();
-        if (account != null) return r;
+        if (account != null || "manual".equals(authMode)) return r;
         boolean hasSession = store.readRefresh() != null;
         if (!hasSession && store.getString("subUrl", null) == null) {
             r.put("account", JSONObject.NULL);
             r.put("servers", new JSONArray());
+            r.put("mode", JSONObject.NULL);
+            r.put("subInfo", JSONObject.NULL);
             r.put("hasSession", false);
             return r;
         }
@@ -334,9 +436,23 @@ final class Core {
                     JSONObject extra = new JSONObject();
                     extra.put("sessionRevoked", true);
                     sendAuth(extra);
+                } else {
+                    JSONObject extra = new JSONObject();
+                    extra.put("loadFailed", true);
+                    sendAuth(extra);
                 }
-            } catch (Exception ignored) {
-            } finally { accountRefreshFuture = null; }
+            } catch (Exception e) {
+                try {
+                    JSONObject extra = new JSONObject();
+                    extra.put("loadFailed", true);
+                    sendAuth(extra);
+                } catch (Exception ignored) {}
+            } finally {
+                if (accountRefreshFuture != null
+                        && accountRefreshFuture.isDone()) {
+                    accountRefreshFuture = null;
+                }
+            }
             return null;
         });
         accountRefreshFuture = f;
@@ -355,9 +471,8 @@ final class Core {
     // Вернулись в приложение из фона — подписку автообновить, если она
     // ещё не подгрузилась или давно не обновлялась (как showWindow на Mac).
     void onForeground() {
-        if (store.readRefresh() != null
-                && (config == null || System.currentTimeMillis() - lastSubRefreshAt > 60000)) {
-            refreshAccountInBackground();
+        if (config == null || System.currentTimeMillis() - lastSubRefreshAt > 60000) {
+            refreshInBackground();
         }
     }
 
@@ -367,6 +482,11 @@ final class Core {
         r.put("servers", servers);
         r.put("connectedTag", connectedTag == null ? JSONObject.NULL : connectedTag);
         r.put("connectedAt", connectedAt == 0 ? JSONObject.NULL : connectedAt);
+        r.put("mode", authMode == null ? JSONObject.NULL : authMode);
+        r.put("subInfo", subInfo == null ? JSONObject.NULL : subInfo);
+        r.put("vpnRunning", vpnRunning);
+        r.put("totalUp", trafficTotalUp);
+        r.put("totalDown", trafficTotalDown);
         return r;
     }
 
@@ -389,6 +509,9 @@ final class Core {
             r.put("connectedTag", connectedTag == null ? JSONObject.NULL : connectedTag);
             r.put("connectedAt", connectedAt == 0 ? JSONObject.NULL : connectedAt);
             r.put("servers", servers);
+            r.put("account", account == null ? JSONObject.NULL : account);
+            r.put("mode", authMode == null ? JSONObject.NULL : authMode);
+            r.put("subInfo", subInfo == null ? JSONObject.NULL : subInfo);
             emit("status", r);
         } catch (Exception ignored) {}
     }
@@ -418,7 +541,7 @@ final class Core {
         authPollId = pollId;
         io.execute(() -> {
             long started = System.currentTimeMillis();
-            while (authPolling) {
+            while (authPolling && pollId.equals(authPollId)) {
                 try {
                     if (System.currentTimeMillis() - started > 10 * 60 * 1000) {
                         authPolling = false;
@@ -448,18 +571,28 @@ final class Core {
         Resp p = cab("POST", "/api/cabinet/auth/desktop/poll", pb, null);
         if (p.json != null && "done".equals(p.json.optString("status"))) {
             synchronized (this) {
-                if (!authPolling) return true;
+                if (!authPolling || !pollId.equals(authPollId)) return true;
                 authPolling = false;
             }
+            String at = p.json.optString("access_token");
+            String rt = p.json.optString("refresh_token");
+            if (at.isEmpty() || rt.isEmpty()) {
+                JSONObject extra = new JSONObject();
+                extra.put("authError", "Кабинет не отдал токены входа. Попробуй войти ещё раз.");
+                sendAuth(extra);
+                return true;
+            }
+            sessionGen++;
             sessionRevoked = false;
-            accessToken = p.json.optString("access_token");
-            store.saveRefresh(p.json.optString("refresh_token"));
+            pendingSessionClear = false;
+            accessToken = at;
+            store.saveRefresh(rt);
             loadAccount();
             sendAuth(null);
             return true;
         } else if (p.status == 404) {
             synchronized (this) {
-                if (!authPolling) return true;
+                if (!authPolling || !pollId.equals(authPollId)) return true;
                 authPolling = false;
             }
             JSONObject extra = new JSONObject();
@@ -485,15 +618,31 @@ final class Core {
     }
 
     void logout() throws Exception {
-        disconnect();
+        authPolling = false;
+        sessionRevoked = false;
+        pendingSessionClear = false;
+        sessionGen++;
         String refresh = store.readRefresh();
-        try {
-            JSONObject b = new JSONObject();
-            b.put("refresh_token", refresh);
-            cab("POST", "/api/cabinet/auth/logout", b, null);
-        } catch (Exception ignored) {}
+        disconnect();
+        if (refresh != null) {
+            io.execute(() -> {
+                try {
+                    JSONObject b = new JSONObject();
+                    b.put("refresh_token", refresh);
+                    cab("POST", "/api/cabinet/auth/logout", b, null);
+                } catch (Exception ignored) {}
+            });
+        }
         clearSessionState();
+        config = null;
+        servers = new JSONArray();
+        subInfo = null;
+        authMode = null;
         store.remove("subUrl");
+        store.remove("subInfoCache");
+        for (String f : new String[]{"sing-box.json", "xray.json", "cache.db"}) {
+            try { new File(ctx.getFilesDir(), f).delete(); } catch (Exception ignored) {}
+        }
         sendAuth(null);
     }
 
@@ -501,6 +650,132 @@ final class Core {
     static final class SubResult {
         Object config; // JSONObject (SFA) или JSONArray (Happ)
         Double intervalHours;
+        JSONObject info;
+    }
+
+    static final class SubException extends Exception {
+        JSONObject info;
+        SubException(String msg, JSONObject info) { super(msg); this.info = info; }
+    }
+
+    static String decodeB64Header(String v) {
+        if (v == null) return null;
+        String raw = v.trim();
+        boolean marked = raw.startsWith("base64:");
+        String b64 = marked ? raw.substring(7) : raw;
+        try {
+            String txt = new String(android.util.Base64.decode(b64,
+                    android.util.Base64.DEFAULT), StandardCharsets.UTF_8).trim();
+            if (!txt.isEmpty() && txt.indexOf('\ufffd') < 0) return txt;
+        } catch (Exception ignored) {}
+        return marked ? null : raw;
+    }
+
+    static JSONObject parseSubscriptionHeaders(Map<String, List<String>> headers) {
+        if (headers == null) return null;
+        Map<String, String> h = new HashMap<>();
+        for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) {
+                h.put(e.getKey().toLowerCase(), e.getValue().get(0));
+            }
+        }
+        try {
+            JSONObject info = new JSONObject();
+            String ui = h.get("subscription-userinfo");
+            if (ui != null) {
+                for (String part : ui.split(";")) {
+                    String[] kv = part.split("=", 2);
+                    if (kv.length != 2) continue;
+                    String k = kv[0].trim();
+                    if (k.equals("upload") || k.equals("download")
+                            || k.equals("total") || k.equals("expire")) {
+                        try { info.put(k, Long.parseLong(kv[1].trim())); }
+                        catch (Exception ignored) {}
+                    }
+                }
+            }
+            String title = decodeB64Header(h.get("profile-title"));
+            if (title != null) info.put("title", title);
+            String cd = h.get("content-disposition");
+            if (cd != null) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("filename\\*?=(?:UTF-8'')?\"?([^\";]+)\"?",
+                                java.util.regex.Pattern.CASE_INSENSITIVE).matcher(cd);
+                if (m.find()) info.put("username", m.group(1).trim());
+            }
+            if ("true".equals(h.get("x-hwid-max-devices-reached"))
+                    || "true".equals(h.get("x-hwid-limit"))) info.put("hwidLimit", true);
+            if ("true".equals(h.get("x-hwid-not-supported"))) {
+                info.put("hwidNotSupported", true);
+            }
+            String ann = decodeB64Header(h.get("announce"));
+            if (ann != null) info.put("announce", ann);
+            if (h.get("support-url") != null) info.put("supportUrl", h.get("support-url"));
+            return info.length() > 0 ? info : null;
+        } catch (Exception e) { return null; }
+    }
+
+    static String stubReason(JSONObject info, JSONObject cfg) {
+        if (info != null && (info.optBoolean("hwidLimit")
+                || info.optBoolean("hwidNotSupported"))) return "hwid";
+        JSONArray outs = cfg != null ? cfg.optJSONArray("outbounds") : null;
+        if (outs == null) return null;
+        int real = 0, stubs = 0;
+        for (int i = 0; i < outs.length(); i++) {
+            JSONObject o = outs.optJSONObject(i);
+            if (o == null) continue;
+            String t = o.optString("type");
+            if (!t.equals("vless") && !t.equals("hysteria2")) continue;
+            real++;
+            String srv = o.optString("server", "");
+            if (srv.isEmpty() || srv.equals("0.0.0.0")) stubs++;
+        }
+        if (real > 0 && stubs == real) {
+            long expire = info != null ? info.optLong("expire") : 0;
+            if (expire > 0 && expire * 1000 < System.currentTimeMillis()) return "expired";
+            long total = info != null ? info.optLong("total") : 0;
+            long used = info != null
+                    ? info.optLong("upload") + info.optLong("download") : 0;
+            if (total > 0 && used >= total) return "traffic";
+            return "disabled";
+        }
+        return null;
+    }
+
+    static SubException stubError(String reason, JSONObject info) {
+        String ann = info != null && info.has("announce")
+                ? " " + info.optString("announce") : "";
+        String msg;
+        switch (reason) {
+            case "hwid": msg = "Достигнут лимит устройств подписки. Удали лишнее устройство в боте или кабинете и обнови подписку." + ann; break;
+            case "expired": msg = "Срок подписки истёк. Продли её в боте или кабинете и обнови подписку."; break;
+            case "traffic": msg = "Трафик подписки исчерпан. Продли или смени тариф в боте или кабинете."; break;
+            default: msg = "Подписка отключена на сервере. Проверь её в боте или кабинете.";
+        }
+        return new SubException(msg, info);
+    }
+
+    static String extractSubUrl(String text) {
+        if (text == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("https://(?:key|sub)\\.drbl\\.tech/[^\\s\"'<>]+",
+                        java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text);
+        if (!m.find()) return null;
+        return m.group().replaceAll("[),.;]+$", "");
+    }
+
+    static Exception humanNetError(Exception e, String what) {
+        String msg = String.valueOf(e.getMessage());
+        if (e instanceof java.net.UnknownHostException) {
+            return new Exception(what + ": не удалось найти сервер (DNS). Проверь интернет или попробуй ещё раз через минуту.");
+        }
+        if (e instanceof java.net.SocketTimeoutException) {
+            return new Exception(what + ": сервер не ответил вовремя. Интернет может работать — попробуй ещё раз.");
+        }
+        if (msg.contains("reset") || msg.contains("refused") || msg.contains("broken pipe")) {
+            return new Exception(what + ": соединение с сервером оборвалось. Попробуй ещё раз.");
+        }
+        return e;
     }
 
     static String mirrorSubUrl(String url) {
@@ -527,14 +802,39 @@ final class Core {
             r = http("GET", url, null, null, h);
         } catch (Exception e) {
             String m = mirrorSubUrl(url);
-            if (m == null) throw e;
-            r = http("GET", m, null, null, h);
+            if (m == null) throw humanNetError(e, "Не удалось загрузить подписку");
+            try { r = http("GET", m, null, null, h); }
+            catch (Exception e2) {
+                throw humanNetError(e2, "Не удалось загрузить подписку");
+            }
         }
-        if (r.status != 200) throw new Exception("Панель ответила " + r.status);
+        JSONObject info = parseSubscriptionHeaders(r.headers);
+        if (r.status == 404 || r.status == 502) {
+            throw new Exception("Подписка по этой ссылке не найдена. Проверь, что ссылка скопирована целиком, или возьми свежую в боте.");
+        }
+        if (r.status == 401 || r.status == 403) {
+            throw new Exception("Сервер отклонил эту ссылку подписки. Возьми свежую ссылку в боте или кабинете.");
+        }
+        if (r.status != 200) {
+            throw new Exception("Сервер подписки ответил " + r.status + ". Попробуй обновить ещё раз через минуту.");
+        }
+        if (info != null && (info.optBoolean("hwidLimit")
+                || info.optBoolean("hwidNotSupported"))) {
+            throw stubError("hwid", info);
+        }
         SubResult out = new SubResult();
+        out.info = info;
         String body = r.body.trim();
-        if (body.startsWith("[")) out.config = new JSONArray(body);
-        else out.config = new JSONObject(body);
+        try {
+            if (body.startsWith("[")) out.config = new JSONArray(body);
+            else out.config = new JSONObject(body);
+        } catch (Exception e) {
+            throw new Exception("По этой ссылке сервер не отдал подписку. Проверь ссылку или возьми свежую в боте.");
+        }
+        if (out.config instanceof JSONObject) {
+            String stub = stubReason(info, (JSONObject) out.config);
+            if (stub != null) throw stubError(stub, info);
+        }
         for (Map.Entry<String, List<String>> e : r.headers.entrySet()) {
             if (e.getKey() != null && e.getKey().equalsIgnoreCase("profile-update-interval")
                     && !e.getValue().isEmpty()) {
@@ -548,41 +848,77 @@ final class Core {
     }
 
     void applySubscription(String url) throws Exception {
+        applyLock.lock();
+        try { applySubscriptionInner(url); }
+        finally { applyLock.unlock(); }
+    }
+
+    private void applySubscriptionInner(String url) throws Exception {
         Future<SubResult> sfaF = io.submit(() ->
                 fetchSubscription(url, "SFA/1.11.0 (Drebol VPN Android)"));
         Future<SubResult> happF = io.submit(() -> {
             try { return fetchSubscription(url, "Happ/2.0 (Drebol VPN Android)"); }
             catch (Exception e) { return null; }
         });
-        SubResult r = sfaF.get(40, TimeUnit.SECONDS);
-        SubResult xr = happF.get(40, TimeUnit.SECONDS);
+        SubResult r, xr;
+        try {
+            r = sfaF.get(40, TimeUnit.SECONDS);
+            xr = happF.get(40, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            sfaF.cancel(true); happF.cancel(true);
+            if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
+            throw e;
+        }
+        if (r.intervalHours == null && xr != null) r.intervalHours = xr.intervalHours;
         if (!(r.config instanceof JSONObject)) {
             throw new Exception("Подписка отдала не sing-box конфиг. Проверь ссылку.");
         }
         JSONObject prevConfig = config;
+        JSONObject prevInfo = subInfo;
         Map<String, JSONArray> prevXray = new LinkedHashMap<>(xrayProfiles);
         List<String> prevDirect = directSuffixes, prevBlock = blockSuffixes;
         JSONArray prevServers = servers;
         Double prevInterval = subUpdateIntervalHours;
         try {
+            JSONArray candidate = parseServers((JSONObject) r.config);
+            boolean hasReal = false;
+            for (int i = 0; i < candidate.length(); i++) {
+                JSONObject sv = candidate.optJSONObject(i);
+                if (sv != null && !sv.isNull("host")
+                        && !"0.0.0.0".equals(sv.optString("host"))) hasReal = true;
+            }
+            if (!hasReal) {
+                throw new Exception("Сервер не отдал рабочих серверов по этой ссылке. Прежняя подписка сохранена.");
+            }
             config = (JSONObject) r.config;
+            if (r.info != null) {
+                subInfo = r.info;
+                subInfo.put("updatedAt", System.currentTimeMillis());
+            }
             subUpdateIntervalHours = r.intervalHours;
-            scheduleSubAutoUpdate();
-            xrayProfiles.clear();
-            directSuffixes = null;
-            blockSuffixes = null;
             if (xr != null && xr.config instanceof JSONArray) {
-                try { parseXraySubscription((JSONArray) xr.config); } catch (Exception ignored) {}
+                Map<String, JSONArray> keepX = new LinkedHashMap<>(xrayProfiles);
+                List<String> keepD = directSuffixes, keepB = blockSuffixes;
+                xrayProfiles.clear();
+                directSuffixes = null;
+                blockSuffixes = null;
+                try { parseXraySubscription((JSONArray) xr.config); }
+                catch (Exception e) {
+                    xrayProfiles.clear(); xrayProfiles.putAll(keepX);
+                    directSuffixes = keepD; blockSuffixes = keepB;
+                }
             }
             servers = mergeServers(parseServers(config));
         } catch (Exception e) {
             // Ошибка обновления не ломает сохранённый конфиг.
-            config = prevConfig; xrayProfiles.clear(); xrayProfiles.putAll(prevXray);
+            config = prevConfig; subInfo = prevInfo;
+            xrayProfiles.clear(); xrayProfiles.putAll(prevXray);
             directSuffixes = prevDirect; blockSuffixes = prevBlock;
             servers = prevServers; subUpdateIntervalHours = prevInterval;
             throw e;
         }
         store.putString("serversCache", servers.toString());
+        if (subInfo != null) store.putString("subInfoCache", subInfo.toString());
         // Полный кэш на диск: sing-box + CDN-профили -2 + роутинг +
         // список серверов. Подключение после рестарта не требует
         // доступа к подписке вообще, все страны и Автовыбор из кэша.
@@ -600,9 +936,11 @@ final class Core {
             bundle.put("blockSuffixes", blockSuffixes == null
                     ? JSONObject.NULL : new JSONArray(blockSuffixes));
             bundle.put("servers", servers);
+            bundle.put("subInfo", subInfo == null ? JSONObject.NULL : subInfo);
             bundle.put("savedAt", System.currentTimeMillis());
             store.putString("configBundleCache", bundle.toString());
         } catch (Exception ignored) {}
+        scheduleSubAutoUpdate();
         lastSubRefreshAt = System.currentTimeMillis();
     }
 
@@ -654,9 +992,11 @@ final class Core {
                     if (domains == null) continue;
                     for (int k = 0; k < domains.length(); k++) {
                         String d = domains.optString(k);
-                        if (d.startsWith("domain:")) {
-                            ("block".equals(rule.optString("outboundTag")) ? block : direct)
-                                    .add(d.substring(7));
+                        if (!d.startsWith("domain:")) continue;
+                        if ("block".equals(rule.optString("outboundTag"))) {
+                            block.add(d.substring(7));
+                        } else if ("direct".equals(rule.optString("outboundTag"))) {
+                            direct.add(d.substring(7));
                         }
                     }
                 }
@@ -722,7 +1062,7 @@ final class Core {
     void scheduleSubAutoUpdate() {
         if (subUpdateThread != null) { subUpdateThread.interrupt(); subUpdateThread = null; }
         if (subUpdateIntervalHours == null) return;
-        long ms = Math.max(5 * 60 * 1000L, (long) (subUpdateIntervalHours * 3600 * 1000));
+        long ms = Math.min(24 * 3600 * 1000L, Math.max(5 * 60 * 1000L, (long) (subUpdateIntervalHours * 3600 * 1000)));
         subUpdateThread = new Thread(() -> {
             while (!Thread.currentThread().isInterrupted()) {
                 try { Thread.sleep(ms); } catch (InterruptedException e) { return; }
@@ -734,31 +1074,58 @@ final class Core {
     }
 
     JSONObject loadSubscription(String url) throws Exception {
-        String clean = url == null ? "" : url.trim();
-        if (!clean.matches("^https://(sub|key)\\.drbl\\.tech/.*")) {
-            throw new Exception("Нужна ссылка подписки Drebol: https://sub.drbl.tech/…");
+        String clean = extractSubUrl(url);
+        if (clean == null) {
+            throw new Exception("Это не ссылка подписки Drebol. Вставь ссылку вида https://key.drbl.tech/… из бота или кабинета.");
         }
-        applySubscription(clean);
-        if (servers.length() == 0) throw new Exception("В подписке нет серверов");
+        try { applySubscription(clean); }
+        catch (SubException e) {
+            if (e.info != null) subInfo = e.info;
+            throw e;
+        }
+        if (servers.length() == 0) {
+            throw new Exception("Сервер не отдал серверов по этой ссылке. Возьми свежую ссылку в боте.");
+        }
+        if (store.readRefresh() != null || account != null) {
+            sessionGen++;
+            accessToken = null;
+            store.clearSession();
+        }
         store.putString("subUrl", clean);
+        pendingSessionClear = false;
+        authMode = "manual";
+        account = null;
         sendStatus();
-        JSONObject r = new JSONObject();
-        r.put("servers", servers);
-        return r;
+        return stateJson();
     }
 
     JSONObject refreshSubscription() throws Exception {
-        if (account != null && store.readRefresh() != null) {
+        if (store.readRefresh() != null) {
             JSONObject fresh = loadAccount();
-            if (fresh == null && config == null) {
+            if (fresh == null && sessionRevoked) {
                 throw new Exception("Сессия завершена — войди заново");
+            }
+            if (fresh == null && config == null) {
+                throw new Exception("Кабинет сейчас недоступен. Подключение и серверы из кэша на месте — попробуй обновить позже.");
             }
         } else {
             String url = store.getString("subUrl", null);
-            if (url == null) throw new Exception("Нет подписки для обновления");
-            applySubscription(url);
+            if (url == null) {
+                throw new Exception("Подписка не добавлена: войди в аккаунт или добавь ссылку key.drbl.tech");
+            }
+            try { applySubscription(url); }
+            catch (SubException e) {
+                if (e.info != null) subInfo = e.info;
+                throw e;
+            }
+            authMode = "manual";
         }
-        if (servers.length() == 0) throw new Exception("В подписке нет серверов");
+        if (servers.length() == 0) {
+            restoreCachedState();
+            if (servers.length() == 0) {
+                throw new Exception("Серверов в подписке нет. Проверь подписку в боте или кабинете.");
+            }
+        }
         // Обновление не трогает живое подключение и не разрывает его
         // при ошибке: новый конфиг применится при следующем подключении.
         return stateJson();
@@ -774,6 +1141,10 @@ final class Core {
     }
 
     JSONObject pingServers() throws Exception {
+        if (servers.length() == 0) restoreCachedState();
+        if (servers.length() == 0) {
+            throw new Exception("Серверов нет — обнови подписку или войди заново");
+        }
         Map<String, Future<Integer>> futures = new HashMap<>();
         List<JSONObject> members = new ArrayList<>();
         String autoTag = null;
@@ -781,7 +1152,7 @@ final class Core {
             JSONObject s = servers.getJSONObject(i);
             String tag = s.optString("tag");
             if (tag.contains("Автовыбор")) { autoTag = tag; continue; }
-            if (!s.isNull("host")) members.add(s);
+            if (!s.isNull("host") && !"0.0.0.0".equals(s.optString("host"))) members.add(s);
             final JSONObject fs = s;
             futures.put(tag, io.submit(() -> {
                 if (fs.isNull("host")) return null;
@@ -794,7 +1165,8 @@ final class Core {
         Integer best = null;
         for (Map.Entry<String, Future<Integer>> e : futures.entrySet()) {
             Integer ms = null;
-            try { ms = e.getValue().get(6, TimeUnit.SECONDS); } catch (Exception ignored) {}
+            try { ms = e.getValue().get(6, TimeUnit.SECONDS); }
+            catch (Exception ex) { e.getValue().cancel(true); }
             results.put(e.getKey(), ms == null ? JSONObject.NULL : ms);
             if (ms != null && (best == null || ms < best)) best = ms;
         }
@@ -1031,7 +1403,10 @@ final class Core {
                     xrayProcess.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = r.readLine()) != null) {
-                    synchronized (log) { log.append(line).append('\n'); }
+                    synchronized (log) {
+                        log.append(line).append('\n');
+                        if (log.length() > 8192) log.delete(0, log.length() - 8192);
+                    }
                 }
             } catch (Exception ignored) {}
         });
@@ -1058,8 +1433,12 @@ final class Core {
 
     void stopXray() {
         if (xrayProcess != null) {
-            xrayProcess.destroy();
+            Process proc = xrayProcess;
             xrayProcess = null;
+            proc.destroy();
+            try {
+                if (!proc.waitFor(2, TimeUnit.SECONDS)) proc.destroyForcibly();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -1094,6 +1473,7 @@ final class Core {
                 }
                 directSuffixes = jsonStringList(bundle.optJSONArray("directSuffixes"));
                 blockSuffixes = jsonStringList(bundle.optJSONArray("blockSuffixes"));
+                if (subInfo == null) subInfo = bundle.optJSONObject("subInfo");
                 JSONArray cachedServers = bundle.optJSONArray("servers");
                 servers = cachedServers != null && cachedServers.length() > 0
                         ? cachedServers : mergeServers(parseServers(config));
@@ -1124,19 +1504,22 @@ final class Core {
             JSONArray sc = store.getJsonArray("serversCache");
             if (sc != null) servers = sc;
         }
+        if (subInfo == null) subInfo = store.getJsonObject("subInfoCache");
         if (account == null) {
             JSONObject cache = store.getJsonObject("accountCache");
             if (cache != null) account = cache;
         }
-        if (account == null && config != null
-                && (store.readRefresh() != null
-                    || store.getString("subUrl", null) != null)) {
+        if (account != null) authMode = "account";
+        else if (config != null && store.readRefresh() != null) {
             try {
                 account = new JSONObject();
                 account.put("user", new JSONObject());
                 account.put("subscription", JSONObject.NULL);
                 account.put("offlineCache", true);
+                authMode = "account";
             } catch (Exception ignored) {}
+        } else if (config != null && store.getString("subUrl", null) != null) {
+            authMode = "manual";
         }
         return config != null;
     }
@@ -1166,13 +1549,38 @@ final class Core {
             try { applySubscription(url); } catch (Exception ignored) {}
         }
         if (config == null) {
-            throw new Exception("Не удалось загрузить подписку — проверь интернет и попробуй ещё раз");
+            throw new Exception("Подписка ещё не загружалась, а сервер сейчас недоступен. Попробуй ещё раз, когда появится связь с Drebol.");
         }
     }
 
     JSONObject connect(String tag) throws Exception {
+        connectLock.lock();
+        try { return connectInner(tag); }
+        finally { connectLock.unlock(); }
+    }
+
+    private JSONObject connectInner(String tag) throws Exception {
+        if (servers.length() > 0) {
+            boolean known = false;
+            for (int i = 0; i < servers.length(); i++) {
+                if (tag != null && tag.equals(servers.optJSONObject(i) != null
+                        ? servers.optJSONObject(i).optString("tag") : null)) known = true;
+            }
+            if (!known) {
+                restoreCachedState();
+                for (int i = 0; i < servers.length(); i++) {
+                    JSONObject sv = servers.optJSONObject(i);
+                    if (sv != null && tag != null && tag.equals(sv.optString("tag"))) known = true;
+                }
+            }
+            if (!known && servers.length() > 0) {
+                throw new Exception("Этот сервер исчез из подписки. Обнови подписку и выбери сервер из списка.");
+            }
+        }
         ensureConfig();
-        disconnectInternal(false);
+        long keepSince = connectedTag != null ? connectedAt : 0;
+        switchingCore = true;
+        try { disconnectInternal(false); } finally { switchingCore = false; }
         if (xrayProfiles.containsKey(tag)) startXray(tag);
         JSONObject runCfg = buildRunConfig(tag, store.getBool("ruDirect", true));
         writeFile(new File(ctx.getFilesDir(), "sing-box.json"), runCfg.toString());
@@ -1215,7 +1623,7 @@ final class Core {
                     : "VPN не стартовал. Разреши VPN-подключение и попробуй ещё раз");
         }
         connectedTag = tag;
-        connectedAt = System.currentTimeMillis();
+        connectedAt = keepSince > 0 ? keepSince : System.currentTimeMillis();
         startTraffic();
         sendStatus();
         JSONObject r = new JSONObject();
@@ -1249,12 +1657,21 @@ final class Core {
             connectedAt = 0;
             stopTraffic();
             stopXray();
+            if (pendingSessionClear && !switchingCore) {
+                pendingSessionClear = false;
+                clearSessionState();
+            }
             sendStatus();
         }
     }
 
     void disconnectInternal(boolean notify) {
         stopTraffic();
+        if (pendingSessionClear && !switchingCore) {
+            pendingSessionClear = false;
+            // Чистку выполним после остановки сервиса ниже.
+            io.execute(() -> clearSessionState());
+        }
         Intent intent = new Intent(ctx, DrebolVpnService.class);
         intent.setAction(DrebolVpnService.ACTION_STOP);
         try { ctx.startService(intent); } catch (Exception ignored) {}
@@ -1265,7 +1682,9 @@ final class Core {
     }
 
     JSONObject disconnect() throws Exception {
-        disconnectInternal(true);
+        connectLock.lock();
+        try { disconnectInternal(true); }
+        finally { connectLock.unlock(); }
         JSONObject r = new JSONObject();
         r.put("connectedTag", JSONObject.NULL);
         r.put("connectedAt", JSONObject.NULL);
@@ -1453,6 +1872,10 @@ final class Core {
         JSONObject p = prefs();
         p.put("connectedTag", connectedTag == null ? JSONObject.NULL : connectedTag);
         p.put("connectedAt", connectedAt == 0 ? JSONObject.NULL : connectedAt);
+        p.put("account", account == null ? JSONObject.NULL : account);
+        p.put("servers", servers);
+        p.put("mode", authMode == null ? JSONObject.NULL : authMode);
+        p.put("subInfo", subInfo == null ? JSONObject.NULL : subInfo);
         return p;
     }
 
@@ -1490,7 +1913,9 @@ final class Core {
         }
         String latest = android.optString("version");
         out.put("latest", latest);
-        out.put("available", !latest.isEmpty() && cmpVersion(latest, VERSION) > 0);
+        String dlUrl = android.optString("url");
+        out.put("available", !latest.isEmpty() && cmpVersion(latest, VERSION) > 0
+                && dlUrl.startsWith("https://"));
         out.put("url", android.optString("url"));
         out.put("size", android.optLong("size"));
         out.put("notes", android.optString("notes", ""));
@@ -1502,6 +1927,9 @@ final class Core {
         if (!u.optBoolean("available") || u.optString("url").isEmpty()) {
             throw new Exception("Новой версии нет");
         }
+        if (!u.optString("url").startsWith("https://")) {
+            throw new Exception("Сервер обновлений дал небезопасную ссылку — не открываю");
+        }
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(u.optString("url")));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(intent);
@@ -1511,14 +1939,14 @@ final class Core {
         return r;
     }
 
-    void openLink(String name) {
+    void openLink(String name) throws Exception {
         Map<String, String> links = new HashMap<>();
         links.put("bot", "https://t.me/drebolvpn_bot");
         links.put("support", "https://t.me/drebolvpn_supbot");
         links.put("cabinet", "https://cab.drebol.tech");
         links.put("site", "https://drebol.tech");
         String url = links.get(name);
-        if (url == null) return;
+        if (url == null) throw new Exception("Неизвестная ссылка");
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(intent);

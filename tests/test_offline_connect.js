@@ -66,7 +66,8 @@ Module._load = origLoad;
 
 (async () => {
   const state = await handlers.get('auth:state')({});
-  assert.ok(state.account, 'главный экран из кэша без снимка аккаунта');
+  assert.strictEqual(state.mode, 'manual', 'ручная подписка из кэша — главный экран без фейкового аккаунта');
+  assert.strictEqual(state.account, null);
   assert.deepStrictEqual(state.servers.map((s) => s.tag),
     ['Автовыбор', 'Германия-1', 'Германия-2']);
   await main.ensureConfig();  // не ждёт сеть и не падает офлайн

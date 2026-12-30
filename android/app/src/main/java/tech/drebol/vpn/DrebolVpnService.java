@@ -75,11 +75,18 @@ public class DrebolVpnService extends VpnService
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        if (intent == null) {
+            // START_STICKY restart без команды: честно останавливаемся,
+            // а не висим зомби-сервисом при мёртвом TUN.
+            if (Core.instance != null) Core.instance.onVpnStopped();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP.equals(intent.getAction())) {
             stopVpn();
             return START_NOT_STICKY;
         }
-        if (intent != null && ACTION_START.equals(intent.getAction())) {
+        if (ACTION_START.equals(intent.getAction())) {
             currentTag = intent.getStringExtra("tag");
             try {
                 startForeground(NOTIFICATION_ID, buildNotification(currentTag));
@@ -158,6 +165,7 @@ public class DrebolVpnService extends VpnService
             }
         } catch (Exception ignored) {}
         closeTun();
+        if (Core.instance != null) Core.instance.onVpnStopped();
         super.onDestroy();
     }
 
@@ -237,7 +245,6 @@ public class DrebolVpnService extends VpnService
                 .setSession("Drebol VPN")
                 .setMtu((int) options.getMTU());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false);
-        builder.allowBypass();
 
         List<RoutePrefix> inet4 = drain(options.getInet4Address());
         List<RoutePrefix> inet6 = drain(options.getInet6Address());
@@ -283,8 +290,9 @@ public class DrebolVpnService extends VpnService
             }
         }
         // Своё приложение — мимо туннеля (xray -2, кабинет, подписка).
-        try { builder.addDisallowedApplication(getPackageName()); }
-        catch (PackageManager.NameNotFoundException ignored) {}
+        // Если исключить не удалось, пинг/кабинет пойдут петлёй в TUN:
+        // это фатальная ошибка старта, а не молчаливый пропуск.
+        builder.addDisallowedApplication(getPackageName());
 
         ParcelFileDescriptor pfd = builder.establish();
         if (pfd == null) {

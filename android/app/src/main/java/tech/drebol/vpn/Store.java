@@ -35,7 +35,7 @@ final class Store {
     void putBool(String key, boolean value) { prefs.edit().putBoolean(key, value).apply(); }
     void remove(String key) { prefs.edit().remove(key).apply(); }
 
-    String hwid() {
+    synchronized String hwid() {
         String h = prefs.getString("hwid", null);
         if (h == null) {
             byte[] b = new byte[6];
@@ -83,8 +83,9 @@ final class Store {
             c.init(Cipher.ENCRYPT_MODE, key());
             byte[] iv = c.getIV();
             byte[] enc = c.doFinal(token.getBytes(StandardCharsets.UTF_8));
-            putString("session", Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
-                    + Base64.encodeToString(enc, Base64.NO_WRAP));
+            prefs.edit().putString("session",
+                    Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
+                    + Base64.encodeToString(enc, Base64.NO_WRAP)).commit();
         } catch (Exception e) {
             // Keystore недоступен — не пишем plain-токен, сессия не сохранится.
         }
@@ -106,6 +107,6 @@ final class Store {
     void clearSession() {
         prefs.edit().remove("session").remove("accountCache")
                 .remove("serversCache").remove("configCache")
-                .remove("configBundleCache").apply();
+                .remove("configBundleCache").commit();
     }
 }

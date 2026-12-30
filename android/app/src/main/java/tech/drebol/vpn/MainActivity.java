@@ -69,12 +69,13 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
         setContentView(webView);
 
-        core.listener = (name, data) -> runOnUiThread(() -> {
+        myListener = (name, data) -> runOnUiThread(() -> {
             if (webView == null) return;
             webView.evaluateJavascript("window.__event && window.__event("
                     + JSONObject.quote(name) + "," + JSONObject.quote(data.toString()) + ")",
                     null);
         });
+        core.listener = myListener;
 
         webView.loadUrl("file:///android_asset/www/index.html");
         handleAuthReturn(getIntent());
@@ -113,9 +114,11 @@ public class MainActivity extends Activity {
         });
     }
 
+    private Core.Listener myListener;
+
     @Override
     protected void onDestroy() {
-        if (core != null) core.listener = null;
+        if (core != null && core.listener == myListener) core.listener = null;
         if (webView != null) {
             webView.destroy();
             webView = null;
@@ -167,7 +170,7 @@ public class MainActivity extends Activity {
                     Object result = dispatch(method, arg);
                     response.put("ok", true);
                     response.put("result", result == null ? JSONObject.NULL : result);
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     try {
                         response.put("ok", false);
                         String msg = e.getMessage();
