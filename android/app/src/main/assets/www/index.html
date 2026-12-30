@@ -319,8 +319,8 @@
         html += '<div class="sub-line err">Подписка истекла ' + fmtDate(new Date(expMs).toISOString()) + ' — продли в боте или кабинете</div>';
       } else {
         const days = Math.floor(leftMs / 86400000);
-        const left = days >= 1 ? 'осталось ' + days + ' ' + daysWord(days)
-          : 'осталось ' + Math.max(1, Math.floor(leftMs / 3600000)) + ' ч';
+        const left = days >= 1 ? '<span class="hide-compact">осталось </span>' + days + ' ' + daysWord(days)
+          : '<span class="hide-compact">осталось </span>' + Math.max(1, Math.floor(leftMs / 3600000)) + ' ч';
         html += '<div class="sub-line"><span class="hide-compact">Подписка </span>до ' + fmtDate(new Date(expMs).toISOString()) + ' · ' + left + '</div>';
       }
     }
@@ -360,7 +360,7 @@
         '<div class="sub-line">Подписки пока нет — оформи в боте, триал 5 дней</div>';
     } else {
       const left = sub.time_left_display ||
-        (sub.days_left != null ? 'осталось ' + sub.days_left + ' ' + daysWord(sub.days_left) : '');
+        (sub.days_left != null ? '<span class="hide-compact">осталось </span>' + sub.days_left + ' ' + daysWord(sub.days_left) : '');
       html += '<div class="sub-line">' +
         (sub.is_trial ? 'Триал ' : '<span class="hide-compact">Подписка </span>') + 'до ' + fmtDate(sub.end_date) +
         (left ? ' · ' + esc(left) : '') + '</div>';
