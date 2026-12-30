@@ -21,10 +21,10 @@ Google или код на почту.
 
 | Платформа | Версия | Файл |
 |---|---|---|
-| macOS, Apple Silicon (M1 и новее) | 0.3.6 | `Drebol-VPN-0.3.6-arm64.dmg` |
-| macOS, Intel | 0.3.6 | `Drebol-VPN-0.3.6-x64.dmg` |
-| Windows 10/11, x64 | 0.1.3 | `Drebol-VPN-Windows-0.1.3.exe` |
-| Android | 0.2.5 | `Drebol-VPN-Android-0.2.5.apk` |
+| macOS, Apple Silicon (M1 и новее) | 0.3.7 | `Drebol-VPN-0.3.7-arm64.dmg` |
+| macOS, Intel | 0.3.7 | `Drebol-VPN-0.3.7-x64.dmg` |
+| Windows 10/11, x64 | 0.1.4 | `Drebol-VPN-Windows-0.1.4.exe` |
+| Android | 0.2.6 | `Drebol-VPN-Android-0.2.6.apk` |
 
 Не знаете, какой Mac у вас? Меню Apple → «Об этом Mac»: если указан чип
 Apple M1/M2/M3/M4 — берите Apple Silicon, если Intel — Intel.

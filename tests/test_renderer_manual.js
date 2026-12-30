@@ -27,3 +27,19 @@ assert.ok(android.includes("settings.platform === 'android'"), 'android: пла�
 assert.ok(!android.includes("' · Android' : ' · Android'"), 'android: нет arch-косяка');
 assert.ok(android.includes('не ответило вовремя'), 'android: таймаут моста');
 console.log('test_renderer_manual: OK');
+
+// Компактный верх + ТГ-имя + нет paid_ строки в карточке.
+for (const f of files) {
+  const s = fs.readFileSync(f, 'utf8');
+  assert.ok(s.includes('subInfo.name'), f + ': заголовок из ТГ-имени');
+  assert.ok(!s.includes('dim[dim.length - 1].textContent = subInfo.username'),
+    f + ': paid_ строка убрана');
+}
+for (const rel of ['renderer/styles.css',
+                   'android/app/src/main/assets/www/styles.css']) {
+  const css = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+  assert.ok(css.includes('body.compact #sub-info-card'), rel + ': компактная карточка');
+  assert.ok(css.includes('body.compact #stats'), rel + ': компактная статистика');
+  assert.ok(css.includes('body.compact .sub-line.dim'), rel + ': второстепенные строки сворачиваются');
+}
+console.log('test_renderer_manual compact: OK');

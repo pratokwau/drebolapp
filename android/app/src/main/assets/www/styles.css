@@ -200,3 +200,23 @@ img { display: inline-block; }
 body { height: 100dvh; -webkit-tap-highlight-color: transparent; }
 #settings-btn { top: calc(14px + env(safe-area-inset-top)); }
 button { touch-action: manipulation; }
+
+/* Компактный верх при прокрутке серверов: статистика и карточка подписки
+   сжимаются, второстепенные строки сворачиваются — серверов видно больше. */
+#stats, #sub-info-card { transition: padding .45s var(--ease), margin .45s var(--ease); }
+.sub-name, .sub-line, .stat-value, #conn-time { transition: font-size .45s var(--ease), margin .45s var(--ease); }
+.sub-line.dim, .stat-total { max-height: 44px; overflow: hidden; opacity: 1;
+  transition: max-height .45s var(--ease), opacity .3s var(--ease); }
+.sub-actions button { transition: width .45s var(--ease), height .45s var(--ease), font-size .45s var(--ease), border-color .25s var(--ease); }
+body.compact #stats { padding: 6px 14px; margin-bottom: 8px; border-radius: 14px; }
+body.compact .stat-label { font-size: 9px; }
+body.compact .stat-value { font-size: 13px; }
+body.compact #conn-time { font-size: 14px; }
+body.compact .stat-total { max-height: 0; opacity: 0; }
+body.compact #sub-info-card { padding: 8px 13px; margin-bottom: 8px; border-radius: 14px; align-items: center; }
+body.compact #sub-info { display: block; }
+body.compact .sub-name { display: inline; font-size: 14px; margin: 0 8px 0 0; white-space: nowrap; }
+body.compact .sub-line { display: inline; font-size: 11.5px; line-height: 1.4; }
+body.compact .sub-line.dim { display: block; max-height: 0; opacity: 0; }
+body.compact .sub-line.err { display: block; }
+body.compact .sub-actions button { width: 32px; height: 32px; font-size: 15px; border-radius: 10px; }

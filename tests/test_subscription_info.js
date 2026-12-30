@@ -45,3 +45,13 @@ assert.strictEqual(extractSubUrl('https://example.com/abc'), null);
 assert.strictEqual(extractSubUrl(''), null);
 assert.strictEqual(parseSubscriptionHeaders({}), null);
 console.log('test_subscription_info: OK');
+
+// ТГ-имя из x-drebol-name (кириллица base64), paid_ в карточку не идёт.
+const named = parseSubscriptionHeaders({
+  'profile-title': title,
+  'x-drebol-name': 'base64:' + Buffer.from('Максим').toString('base64'),
+  'content-disposition': 'attachment; filename=paid_123456789',
+});
+assert.strictEqual(named.name, 'Максим');
+assert.strictEqual(named.title, 'Drebol VPN');
+console.log('test_subscription_info name: OK');

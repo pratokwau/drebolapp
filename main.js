@@ -1,4 +1,4 @@
-// Drebol VPN desktop — macOS 0.3.6 / Windows 0.1.3
+// Drebol VPN desktop — macOS 0.3.7 / Windows 0.1.4
 // Свой интерфейс (Electron), внутри готовое ядро sing-box.
 // Подписка Drebol запрашивается как SFA (sing-box клиент): панель Remnawave
 // отдаёт готовый sing-box JSON с серверами FI/DE/FR и Автовыбором.
@@ -8,7 +8,7 @@
 let electron = null;
 try { electron = require('electron'); } catch {}
 // Вне Electron (юнит-тесты в node) electron — строка-путь, не объект.
-const { app, BrowserWindow, ipcMain, shell, safeStorage, Menu, Tray, nativeImage } =
+const { app, BrowserWindow, ipcMain, shell, Menu, Tray, nativeImage } =
   (electron && typeof electron === 'object') ? electron : {};
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
@@ -192,6 +192,8 @@ function parseSubscriptionHeaders(headers) {
   }
   const title = decodeB64Header(h['profile-title']);
   if (title) info.title = title;
+  const tgName = decodeB64Header(h['x-drebol-name']);
+  if (tgName) info.name = tgName;
   const cd = h['content-disposition'] || '';
   const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
   if (m) { try { info.username = decodeURIComponent(m[1].trim()); } catch { info.username = m[1].trim(); } }
@@ -1025,29 +1027,27 @@ let authPoll = null;      // {pollId, timer, started, busy}
 
 const sessionFile = () => path.join(userDir(), 'session.bin');
 
+// Refresh-токен — файл 0600 в userData, БЕЗ Electron safeStorage:
+// ad-hoc подпись меняется между сборками, macOS Keychain («Drebol VPN
+// Safe Storage») спрашивал пароль при каждом обновлении. Старый
+// enc1:-файл не расшифровываем вообще (чтение дёрнуло бы Keychain с
+// диалогом пароля) — удаляем и просим войти один раз заново.
+let legacySessionDropped = false;
 function saveRefresh(token) {
   if (!token) return;
   fs.mkdirSync(userDir(), { recursive: true });
-  // Plain-токен на диск не пишем: нет шифрования — сессия только в
-  // памяти до перезапуска, а не секрет открытым текстом.
-  if (!safeStorage.isEncryptionAvailable()) return;
-  const data = Buffer.concat([
-    Buffer.from('enc1:'), safeStorage.encryptString(token)]);
-  fs.writeFileSync(sessionFile(), data, { mode: 0o600 });
+  fs.writeFileSync(sessionFile(), token, { mode: 0o600 });
+  try { fs.chmodSync(sessionFile(), 0o600); } catch {}
 }
 function readRefresh() {
   try {
     const data = fs.readFileSync(sessionFile());
     if (data.subarray(0, 5).toString() === 'enc1:') {
-      if (!safeStorage.isEncryptionAvailable()) return null;
-      return safeStorage.decryptString(data.subarray(5));
+      legacySessionDropped = true;
+      try { fs.unlinkSync(sessionFile()); } catch {}
+      return null;
     }
-    // Старый формат: plain или шифр без маркера — пробуем расшифровать,
-    // при неудаче считаем plain (миграция, файл 0600).
-    if (safeStorage.isEncryptionAvailable()) {
-      try { return safeStorage.decryptString(data); } catch {}
-    }
-    const plain = data.toString('utf8');
+    const plain = data.toString('utf8').trim();
     return plain && !plain.includes('\ufffd') ? plain : null;
   } catch { return null; }
 }
@@ -1319,7 +1319,7 @@ onIpc('auth:state', async () => {
   if (account || authMode === 'manual') return statePayload({ hasSession: true });
   const hasSession = !!readRefresh();
   if (!hasSession && !readSettings().subUrl) {
-    return { account: null, servers: [], connectedTag, connectedAt, mode: null, subInfo: null, hasSession: false };
+    return { account: null, servers: [], connectedTag, connectedAt, mode: null, subInfo: null, hasSession: false, needsRelogin: legacySessionDropped };
   }
   // Конфиг уже загружался хоть раз — сразу главный экран и подключение
   // из кэша, без ожидания cab/sub. Обновление только фоном.

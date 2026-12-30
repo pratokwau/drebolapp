@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
  * CDN-варианты -2 обслуживает xray отдельным процессом, как на Mac.
  */
 final class Core {
-    static final String VERSION = "0.2.5";
+    static final String VERSION = "0.2.6";
     static final String CAB = "https://cab.drebol.tech";
     // Зеркало через Германию на случай бана Финляндии у провайдера.
     static final String MIRROR = "https://denode1.drbl.tech";
@@ -696,6 +696,8 @@ final class Core {
             }
             String title = decodeB64Header(h.get("profile-title"));
             if (title != null) info.put("title", title);
+            String tgName = decodeB64Header(h.get("x-drebol-name"));
+            if (tgName != null) info.put("name", tgName);
             String cd = h.get("content-disposition");
             if (cd != null) {
                 java.util.regex.Matcher m = java.util.regex.Pattern

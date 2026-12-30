@@ -112,7 +112,7 @@
     "dist:win": "bash windows/build.sh",
     "test": "node tests/test_main_ipc.js && node tests/test_offline_connect.js && node tests/test_session_clear.js && node tests/test_traffic_totals.js && node tests/test_subscription_info.js && node tests/test_refresh_singleflight.js && node tests/test_renderer_manual.js"
   },
-  "version": "0.1.3",
+  "version": "0.1.4",
   "homepage": "https://github.com/pratokwau/drebolapp/releases/latest",
   "repository": {
     "type": "git",

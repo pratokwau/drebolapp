@@ -339,20 +339,18 @@
     const box = $('sub-info');
     const u = (account && account.user) || {}, sub = account && account.subscription;
     if (mode === 'manual' || (!account && subInfo)) {
-      const name = (subInfo && (subInfo.title || subInfo.username)) || 'Подписка по ссылке';
+      // Заголовок — имя человека из Telegram (x-drebol-name от панели),
+      // не profile-title «Drebol VPN» и не технический paid_<id>.
+      const name = (subInfo && subInfo.name) || 'Подписка по ссылке';
       let html = '<div class="sub-name"></div>' + subInfoLines();
       if (!subInfo) html += '<div class="sub-line dim">Нажми 🔄, чтобы загрузить срок и трафик</div>';
-      else if (subInfo.username && subInfo.title) html += '<div class="sub-line dim">' + '</div>';
       box.innerHTML = html;
       box.querySelector('.sub-name').textContent = name;
-      const dim = box.querySelectorAll('.sub-line.dim');
-      if (subInfo && subInfo.username && subInfo.title && dim.length) {
-        dim[dim.length - 1].textContent = subInfo.username;
-      }
       return;
     }
     if (!account) { box.innerHTML = '<div class="sub-line">Подписка по ссылке</div>' + subInfoLines(); return; }
-    const name = u.first_name || u.name || u.username || 'Аккаунт Drebol';
+    const tgUser = u.username && !/^paid_\d+$/.test(u.username) ? u.username : null;
+    const name = u.first_name || u.name || tgUser || (subInfo && subInfo.name) || 'Аккаунт Drebol';
     let html = '<div class="sub-name"></div>';
     if (account.offlineCache && !sub) {
       html += subInfoLines() ||
@@ -752,8 +750,9 @@
       return;
     }
     loadSettings();
+    let s = {};
     try {
-      const s = await window.drebol.authState();
+      s = await window.drebol.authState();
       applyState(s);
       if (account || mode === 'manual') { enterMain(); return; }
       if (s.loading || s.hasSession) {
@@ -767,7 +766,7 @@
       return;
     }
     show('screen-welcome');
-    setStatus('Войди, чтобы подгрузить подписку', '', true);
+    setStatus(s.needsRelogin ? 'Приложение обновилось — войди ещё раз, пароль от системы больше не спросит' : 'Войди, чтобы подгрузить подписку', '', true);
   })();
 </script>
 </body>
