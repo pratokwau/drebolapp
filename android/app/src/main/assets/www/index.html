@@ -321,7 +321,7 @@
         const days = Math.floor(leftMs / 86400000);
         const left = days >= 1 ? 'осталось ' + days + ' ' + daysWord(days)
           : 'осталось ' + Math.max(1, Math.floor(leftMs / 3600000)) + ' ч';
-        html += '<div class="sub-line">Подписка до ' + fmtDate(new Date(expMs).toISOString()) + ' · ' + left + '</div>';
+        html += '<div class="sub-line"><span class="hide-compact">Подписка </span>до ' + fmtDate(new Date(expMs).toISOString()) + ' · ' + left + '</div>';
       }
     }
     const used = (subInfo.upload || 0) + (subInfo.download || 0);
@@ -362,7 +362,7 @@
       const left = sub.time_left_display ||
         (sub.days_left != null ? 'осталось ' + sub.days_left + ' ' + daysWord(sub.days_left) : '');
       html += '<div class="sub-line">' +
-        (sub.is_trial ? 'Триал' : 'Подписка') + ' до ' + fmtDate(sub.end_date) +
+        (sub.is_trial ? 'Триал ' : '<span class="hide-compact">Подписка </span>') + 'до ' + fmtDate(sub.end_date) +
         (left ? ' · ' + esc(left) : '') + '</div>';
       html += '<div class="sub-line dim">Устройств: ' + (sub.device_limit || '—') +
         (sub.traffic_limit_gb
@@ -561,7 +561,7 @@
       compactTick = false;
       const y = e.target.scrollTop;
       if (y > 24) document.body.classList.add('compact');
-      else if (y < 4) document.body.classList.remove('compact');
+      else if (y <= 0) document.body.classList.remove('compact');
     });
   }, { passive: true });
 

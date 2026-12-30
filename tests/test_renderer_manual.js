@@ -14,7 +14,7 @@ for (const f of files) {
   assert.ok(!s.includes('placeholder="https://sub.drbl.tech'), f + ': нет sub в placeholder');
   assert.ok(s.includes('function subInfoLines()'), f + ': subInfoLines');
   assert.ok(s.includes("mode === 'manual'"), f + ': режим manual');
-  assert.ok(s.includes('Подписка до '), f + ': срок подписки');
+  assert.ok(s.includes('hide-compact'), f + ': срок подписки');
   assert.ok(s.includes('Трафик без лимита'), f + ': трафик');
   assert.ok(s.includes('Серверов нет — обнови подписку'), f + ': честный пинг без серверов');
   assert.ok(s.includes('Серверы не отвечают'), f + ': честный пинг без ответа');

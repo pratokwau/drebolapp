@@ -210,7 +210,8 @@ body.compact .stat-total { max-height: 0; opacity: 0; }
 body.compact #sub-info-card { padding: 8px 13px; margin-bottom: 8px; border-radius: 14px; align-items: center; }
 body.compact #sub-info { display: block; }
 body.compact .sub-name { display: inline; font-size: 14px; margin: 0 8px 0 0; white-space: nowrap; }
-body.compact .sub-line { display: inline; font-size: 11.5px; line-height: 1.4; }
+body.compact .sub-line { display: inline; font-size: 11px; line-height: 1.4; }
 body.compact .sub-line.dim { display: block; max-height: 0; opacity: 0; }
 body.compact .sub-line.err { display: block; }
 body.compact .sub-actions button { width: 32px; height: 32px; font-size: 15px; border-radius: 10px; }
+body.compact .hide-compact { display: none; }
